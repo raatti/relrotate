@@ -62,10 +62,10 @@ layout_symlink_stage() {
 
 layout_symlink_doctor() { doctor_target_dir; }
 
-# maintenance_page_up: point TARGET at RELEASES_DIR/.maintenance, a page
+# layout_symlink_maintenance: point TARGET at RELEASES_DIR/.maintenance, a page
 # saying a manual update is needed (ON_SECURITY_FAILURE=maintenance, #131).
 # Not a version name, so prune never touches it.
-maintenance_page_up() {
+layout_symlink_maintenance() {
     local dir="$RELEASES_DIR/.maintenance"
     mkdir -p "$dir" || return 1
     cat > "$dir/index.html" <<'EOF' || return 1

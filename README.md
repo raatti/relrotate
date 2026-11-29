@@ -74,7 +74,8 @@ the newest one lacking it).
 If the release list cannot be fetched, is empty, or has releases but none
 with a usable version (upstream changed its tag scheme), `update` exits 1,
 writes `check failed: <reason>` to `last-result` and mails once; it does
-not mail again until a check succeeds. `check` and `update -n` change no state.
+not mail again until a check succeeds (if `check-failed` cannot be written,
+every failing run mails). `check` and `update -n` change no state.
 
 ## Install
 
@@ -149,7 +150,8 @@ notifications work as for any other. Needs `gpgv` (package `gnupg2`).
 
 Needs bash 5.1 or newer (the bash of RHEL 9), `curl`, `jq`, `coreutils` (incl. `timeout`), `tar`, `util-linux` (flock, runuser);
 optional: `gpgv` for signature checks, `unzip`/`xz`/`bzip2` for those
-asset formats, `sendmail` (any MTA) for mail.
+asset formats, `sendmail` (any MTA) for mail, which is on by default (see
+Notifications).
 
 relrotate identifies itself as `relrotate/<version>`. Some forges sit
 behind bot shields (code.forgejo.org uses Anubis) that challenge
@@ -259,7 +261,10 @@ relrotate doctor [app]         check recipes, the newest release's assets,
                                and token/notify files; changes nothing; exit 1
                                on any FAIL
 relrotate digest               send the queued summary (see Notifications)
-relrotate list | update-all
+relrotate list                 list configured apps
+relrotate update-all           update every app, then send the summary (see
+                               Notifications); exit 1 if an app's run or the
+                               summary fails
 ```
 
 `status` shows flags before `last=`: `INCOMPLETE(...)`, `UNHEALTHY(v)`,
@@ -359,8 +364,12 @@ pre_update() { backup_sqlite /var/lib/vaultwarden/db.sqlite3 db; }
 - `backup_pg CONTAINER [DBUSER] [NAME]` runs `pg_dumpall` in the container
   (as `QUADLET_USER` when set) and gzips it; an empty or broken dump fails.
 
-Backups are named `NAME-<old version>-<YYYYmmddHHMMSS>`, written as `.part`
-and renamed when complete; the newest `BACKUP_KEEP` per name are kept.
+Backups are named `NAME-<old version>-<YYYYmmddHHMMSS>.<ext>`, written as
+`.part` and renamed when complete. The first backup taken from an installed
+version is the normal one; any further one while that first one is there ends
+in `.retry.<ext>` and is counted apart, so retries of a failed release never
+push out the backup taken before its first attempt. Per name, the newest
+`BACKUP_KEEP` of each kind are kept, newest by the time in the file name.
 `doctor` checks that `sqlite3` or `podman` is there when a hook calls them.
 
 For container apps relrotate records, before each update, the digest of the
@@ -382,7 +391,8 @@ but the health check fails, the old version is recorded as installed and
 marked unhealthy, so the records match what runs: `status` shows
 `UNHEALTHY(<version>)` (and `INCOMPLETE(...)` for a blocked rollback),
 before `last=`. Every timer run checks its health again before looking for
-releases. While it fails, last-result says "still UNHEALTHY" and, with
+releases (except while `MAINTENANCE` is set, when that version is not what
+runs). While it fails, last-result says "still UNHEALTHY" and, with
 nothing newer to install, the run exits 1 and never records "ok"; a newer
 release is still installed, and its own health check decides. When the
 check passes, relrotate records "healthy again" and mails once. A
@@ -395,8 +405,8 @@ Rolling a failed security release back puts the vulnerable version in
 front of users again, and the next timer run tries the same release
 again. For client-facing apps, set `ON_SECURITY_FAILURE=maintenance` (the
 shipped web-app examples do). A release whose notes match `SECURITY_REGEX`
-and that fails after the flip (`post_flip`, restart or health check) is
-then not reverted:
+and that fails after the flip (a half-way flip, `post_flip`, restart or
+health check) is then not reverted:
 
 - `TARGET` points at `RELEASES_DIR/.maintenance/`, whose `index.html` says
   the service is down for maintenance, and the service is restarted.
@@ -404,6 +414,11 @@ then not reverted:
   `status` shows `MAINTENANCE(<version>)`; one alert per version.
 - Every timer run tries the release again. Once it passes (you fixed the
   config, or a newer release arrived), the app is back and the mark clears.
+  If the page could not be put up, the failed release is still live: it is
+  retried as it is, without extracting it again (no `post_extract`).
+- Set the recipe back to `ON_SECURITY_FAILURE=rollback` and a retry that
+  fails after the flip reverts to the old version; once that version is
+  live, the mark clears.
 - `relrotate rollback <app>` serves the old version anyway and skips the
   failed release; `adopt` clears the mark after a fix by hand.
 
@@ -457,8 +472,16 @@ Paths, ports and hostnames in them are examples; adjust to your host.
 
 ## Notifications
 
+Mail is on by default: with `MAIL_TO` empty or unset, it goes to the local
+`root` account. Set `MAIL_TO` to another address, or to `none` to turn mail
+off; `MAIL_TO=none` with no `NOTIFY` destination leaves the journal only.
+Mail needs a `sendmail` (any MTA); without one every send is a warning in the
+journal, `relrotate doctor` fails and a summary is kept. Where root's mail
+ends up is up to the MTA (e.g. an alias in `/etc/aliases`).
+
 `relrotate setup` asks for a mail address and one chat destination and
-writes them for you, as long as none are set (it then asks about
+writes them for you, as long as no address other than the `root` default and
+no `NOTIFY` destination is set (it then asks about
 self-update, see Install); `install.sh` runs it when it
 is on a terminal. By hand:
 
@@ -497,7 +520,15 @@ each with its full text, then one line per other event. It is sent by
 `relrotate-digest.timer` (daily at 08:00; `systemctl edit
 relrotate-digest.timer` for another time) and at the end of `update-all`.
 Enable the timer when the policy is not `each`. A summary that cannot be
-sent to every destination is kept and goes out with the next one.
+sent to every destination is kept and goes out with the next one. With no
+destination at all (`MAIL_TO=none`, no `NOTIFY`) the queued events are kept
+too (at most the newest 1000), the journal gets a warning and the summary
+exits 1; use `NOTIFY_POLICY=each` for a journal-only host.
+`update-all` exits 1 when its summary could not be sent everywhere, held
+events back or failed in another way, also when every app's run succeeded;
+the apps' updates and their records stay as they are. An event
+that cannot be queued (full or read-only filesystem) is sent at once
+instead.
 
 ## Logs
 

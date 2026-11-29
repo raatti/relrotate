@@ -8,15 +8,21 @@
 #   state_blocked          are updates blocked by an incomplete rollback
 #
 # One file per marker: installed, previous, last-check, last-result, waiting,
-# notified, check-failed, failed-notified, skip, held, unhealthy, incomplete. Meaning:
-# "failed-notified" is "VERSION REASON" of the last alert for a failure before
-# the install (one alert per version and reason). "incomplete" blocks updates, "held" skips them, "unhealthy" names a live
-# version that failed its health check, "skip" names a version not to install.
+# notified, check-failed, held, and the failure marks incomplete, maintenance,
+# unhealthy, failed-notified and skip. "held" skips updates. What the failure
+# marks mean and which event clears them: lib/marks.sh. These are the raw
+# writes; relrotate itself writes through state_write and state_remove, which
+# say what a failure does (lib/outcome.sh). Two deliberate exceptions call
+# state_set directly: commit_result (lib/transaction.sh) and notify_once
+# (lib/outcome.sh).
 
 # state_set NAME VALUE: atomic write of one state file; every state write
 # goes through it, so a crash never leaves an empty "installed".
 state_set() {
-    printf '%s\n' "$2" > "$STATE_DIR/$1.tmp" && mv -f "$STATE_DIR/$1.tmp" "$STATE_DIR/$1"
+    local f="$STATE_DIR/$1"
+    # -T: a directory at NAME fails the write instead of receiving the tmp file.
+    # shellcheck disable=SC2015  # the cleanup is meant to run when either step fails
+    printf '%s\n' "$2" > "$f.tmp" && mv -fT "$f.tmp" "$f" || { rm -f -- "$f.tmp" 2>/dev/null; return 1; }
 }
 
 # state_has NAME: set and not empty (state_set never writes an empty file).

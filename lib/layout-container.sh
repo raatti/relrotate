@@ -233,10 +233,13 @@ layout_container_stage() {
     log info event=staged containers="${#CONTAINERS[@]}"
 }
 
+# The two failure codes of flip and revert (see layout.sh): the quadlets are
+# as they were, or some changed and the switch is incomplete.
+FLIP_UNCHANGED=1 FLIP_BROKEN=2
+
 layout_container_flip() { flip_containers; }
 
-# Returns 0 done, 1 nothing changed, 2 some quadlet was put back but the
-# revert is incomplete (same contract as flip).
+# Returns 0 done, else FLIP_UNCHANGED or FLIP_BROKEN (same contract as flip).
 layout_container_revert() {
     local to="$1" entry q bak rc=0 changed=0
     for entry in "${CONTAINERS[@]}"; do
@@ -262,8 +265,8 @@ layout_container_revert() {
     done
     systemctl_for_app daemon-reload || rc=1
     (( rc == 0 )) && return 0
-    (( changed )) && return 2
-    return 1
+    (( changed )) && return "$FLIP_BROKEN"
+    return "$FLIP_UNCHANGED"
 }
 
 # restore_image_tag VER QUADLET: point the quadlet's (unpinned) tag back at
@@ -346,8 +349,8 @@ rewrite_image() {
     log info event=flipped quadlet="$q" image="$image"
 }
 
-# Returns 1 if nothing changed, 2 if quadlets changed and could not be put
-# back (caller must roll back).
+# Returns 0 done, else FLIP_UNCHANGED, or FLIP_BROKEN if quadlets changed and
+# could not be put back (caller must roll back).
 flip_containers() {
     local entry i
     for i in "${!CONTAINERS[@]}"; do
@@ -361,26 +364,25 @@ flip_containers() {
     undo_flip
 }
 
-# restore_quadlets, then, when that worked (nothing changed), the moved tags.
+# After a failed flip: restore the quadlets and, when that worked, the moved
+# tags. Never returns 0: the flip failed either way.
 undo_flip() {
-    local rc=0
-    restore_quadlets || rc=$?
-    (( rc != 1 )) || unmove_tags
-    return "$rc"
+    restore_quadlets || return "$FLIP_BROKEN"
+    unmove_tags
+    return "$FLIP_UNCHANGED"
 }
 
 # Put every quadlet back from the OLD_VERSION backup made in stage.
-# Returns 1 when that worked (nothing changed), 2 when it did not.
+# Returns 0 when that worked, 1 when it did not.
 restore_quadlets() {
     local entry q
     for entry in "${CONTAINERS[@]}"; do
         q="${entry%%|*}"
         if ! quadlet_put "$q" "$(container_bak_find "$OLD_VERSION" "$q")"; then
-            log err msg="could not restore quadlet" quadlet="$q"; return 2
+            log err msg="could not restore quadlet" quadlet="$q"; return 1
         fi
     done
     if ! systemctl_for_app daemon-reload; then
-        log err msg="daemon-reload failed after restoring quadlets"; return 2
+        log err msg="daemon-reload failed after restoring quadlets"; return 1
     fi
-    return 1
 }

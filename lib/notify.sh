@@ -11,11 +11,12 @@
 #                                      NOTIFY_CTYPE, NOTIFY_HDR (discord, telegram,
 #                                      ntfy, webhook); a new kind is one more adapter
 #   notify_curl PROTO ...              the one curl call; URL and payload go in on stdin
-#   outbox_file, outbox_add            the queue for the summary
 #
 # NOTIFY_POLICY is decided only here (notify_queues, notify_digest_wanted).
-# Needs log, host_name (common.sh) and USER_AGENT (source.sh); the caller sets
-# APP, STATE_ROOT. Nothing here may change the result of an update.
+# The queue and the batch of the summary: spool.sh.
+# Needs log, host_name (common.sh), spool.sh and USER_AGENT (source.sh); the
+# caller sets APP, STATE_ROOT. Nothing here may change the result of an update;
+# a failed summary does make update-all exit 1.
 
 # Policy, one place: does this event wait for the summary?
 #   each      every event now (default)
@@ -25,14 +26,12 @@ notify_queues() { [[ "$NOTIFY_POLICY" == digest || ( "$NOTIFY_POLICY" == failure
 # Is there ever a summary to send (so update-all should run one)?
 notify_digest_wanted() { [[ "$NOTIFY_POLICY" != each ]]; }
 
-# notify SUBJECT BODY [info|alert]: one event for this app, now or queued.
+# notify SUBJECT BODY [info|alert]: one event for this app, now or queued; an
+# event that cannot be queued goes out now.
 notify() {
     local subject="$1" body="$2" level="${3:-alert}"
     log info event=notify subject="$subject" level="$level"
-    if notify_queues "$level"; then
-        outbox_add "$level" "$subject" "$body"
-        return 0
-    fi
+    if notify_queues "$level" && spool_append "$level" "$subject" "$body"; then return 0; fi
     deliver "$(host_name) $APP: $subject" "$body" "relrotate status $APP" || true
 }
 
@@ -59,7 +58,7 @@ deliver() {
 
 send_mail() {
     local title="$1" body="$2" footer="$3"
-    [[ -n "$SENDMAIL" && -x "$SENDMAIL" ]] || { log warning msg="MAIL_TO is set but no sendmail found, mail not sent"; return 1; }
+    [[ -n "$SENDMAIL" && -x "$SENDMAIL" ]] || { log warning msg="no sendmail found, mail to $MAIL_TO not sent (MAIL_TO=none turns mail off)"; return 1; }
     {
         [[ -n "$MAIL_FROM" ]] && printf 'From: %s\n' "$MAIL_FROM"
         printf 'To: %s\n' "$MAIL_TO"
@@ -163,102 +162,77 @@ send_chat() {
         || { log warning msg="sending notification failed" kind="$kind"; return 1; }
 }
 
-# Events waiting for the summary: one JSON line each, appended under a lock.
-outbox_file() { printf '%s/.outbox' "$STATE_ROOT"; }
-outbox_add() {
-    local line
-    line="$(jq -nc --arg t "$(date -Is)" --arg a "$APP" --arg l "$1" --arg s "$2" --arg b "$3" \
-        '{t: $t, app: $a, level: $l, subject: $s, body: $b}')"
-    { flock 8 && printf '%s\n' "$line" >&8; } 8>>"$(outbox_file)" \
-        || log warning msg="could not queue the notification for the summary"
+# digest_fail LOGMSG SUBJECT BODY: something the summary needs is broken.
+digest_fail() {
+    log err msg="$1"
+    # deliver, not notify: a summary policy would queue this for the summary
+    # that cannot be sent. No dry run gets here (digest, update-all).
+    deliver "$(host_name): $2" "$3" "relrotate status" || true
 }
 
 # digest_flush: send everything queued (NOTIFY_POLICY failures|digest) as one
-# message per destination. The queue is moved under its lock into the batch
-# (.outbox.sending), so runs that queue meanwhile are not lost. BATCH.sent
-# holds "COUNT DEST" lines: how many batch lines each destination has. A
-# destination that fails keeps its place and gets what it missed next time;
-# the others are not held up. The batch stays only while one lacks events, and
-# keeps at most DIGEST_KEEP of the newest ones.
-DIGEST_KEEP=1000
+# message per destination (spool.sh keeps the batch and who has what). A
+# destination that fails gets what it missed next time; the others are not held
+# up. Fails when the summary did not go out everywhere (or had nowhere to go),
+# events were held back, the progress could not be saved or the batch could not
+# be removed; update-all then exits 1, as digest does. A lock or batch that
+# cannot be used ends the run here with exit 1.
 digest_flush() {
-    local q; q="$(outbox_file)"
-    local batch="$q.sending" sent="$q.sending.sent"
     # The summary belongs to no app: its log lines and the webhook payload carry app=""
-    local APP=""
-    mkdir -p "$STATE_ROOT"
-    exec 7>"$STATE_ROOT/.digest.lock"
-    flock -n 7 || die 1 "another relrotate digest is running"
-    local -A got=()
+    local APP="" rc=0 d f
     local -a dests=()
-    local n=0 line c d new n_in n_ok rc=0
-    [[ ! -e "$batch" ]] || n="$(wc -l < "$batch")"
-    (( n )) || rm -f -- "$sent"   # a .sent without its batch is left over from a kill
-    if [[ -r "$sent" ]]; then
-        while IFS= read -r line; do
-            c="${line%% *}"; d="${line#* }"
-            # an old BATCH.sent held bare destination names: they had the whole batch
-            if [[ "$c" =~ ^[0-9]+$ && "$line" == *" "* ]]; then got["$d"]="$c"; else got["$line"]="$n"; fi
-        done < "$sent"
+    spool_claim || { rc=1; f="${SPOOL_PATH:-}"; case "$SPOOL_ERR" in
+        lock)
+            digest_fail "cannot open the lock file $f (full or read-only filesystem, or no permission?); no summary was sent" \
+                "cannot open the digest lock file, no summary sent" \
+                "relrotate could not open $f (full or read-only filesystem, or no permission?). No summary was sent. Every summary run sends this until the lock file can be opened."
+            exit 1 ;;
+        busy) die 1 "another relrotate digest is running" ;;
+        batch)
+            digest_fail "cannot read the waiting batch $f (permissions or ownership, or a read error?); kept, no summary was sent" \
+                "cannot read the waiting summary batch, no summary sent" \
+                "relrotate could not read $f (permissions or ownership, or a read error?). It is kept and no summary is sent; queued events wait behind it. Every summary run sends this until the batch can be read."
+            exit 1 ;;
+        upgrade) return 1 ;;
+        queue)
+            digest_fail "cannot open the queue file $f (full or read-only filesystem, or no permission?); the queued events are not sent" \
+                "cannot open the summary queue file, queued events not sent" \
+                "relrotate could not open $f (full or read-only filesystem, or no permission?). Events in it are not sent; an older batch that is waiting is still tried. Every summary run sends this until the queue file can be opened." ;;
+    esac; }
+    if (( ! SPOOL_N )); then
+        (( ! rc )) && spool_finish || return 1
+        log info event=digest-empty; return 0
     fi
-    # shellcheck disable=SC2094  # fd 8 only holds the lock; writers append
-    { flock 8 && if [[ -s "$q" ]]; then
-        n_in="$(wc -l < "$q")"
-        # A torn or edited line, or JSON that is no event, must not block the queue: keep what parses.
-        if new="$(jq -cR 'fromjson? | select(type == "object" and (.subject | type) == "string" and (.app | type) == "string" and (.level | type) == "string") | .t //= "" | .body //= ""' < "$q")"; then
-            [[ -z "$new" ]] || printf '%s\n' "$new" >> "$batch"
-            : > "$q"
-            n_ok=0; [[ -z "$new" ]] || n_ok="$(wc -l <<<"$new")"
-            (( n_in == n_ok )) || log warning msg="dropped unreadable summary lines" lines="$(( n_in - n_ok ))"
-        fi
-    fi; } 8>>"$q"
-    n=0; [[ ! -e "$batch" ]] || n="$(wc -l < "$batch")"
-    (( n )) || { rm -f -- "$batch" "$sent"; log info event=digest-empty; return 0; }
     mapfile -t dests < <(notify_dests)
     for d in "${dests[@]}"; do
-        c="${got[$d]:-0}"
-        if (( c > n )); then
-            log warning msg="summary progress larger than the batch is stale; sending the batch from the start" dest="$d"
-            c=0
-        fi
-        (( c < n )) || continue
-        if digest_send "$batch" "$c" "$d"; then got["$d"]="$n"; digest_sent_save "$sent"; else rc=1; fi
+        (( ${SPOOL_GOT[$d]:-0} < SPOOL_N )) || continue
+        digest_send "$d" || continue
+        spool_ack "$d" "$SPOOL_N" \
+            || { log warning msg="could not save the send progress $(spool_batch); a later summary may send events again" dest="$d"; rc=1; }
     done
-    if (( rc == 0 )); then
-        rm -f -- "$batch" "$sent"
-        log info event=digest-sent events="$n"
-        return 0
-    fi
-    log warning msg="summary not sent everywhere; retried next time for the rest" events="$n"
-    if (( n > DIGEST_KEEP )); then
-        local drop=$(( n - DIGEST_KEEP ))
-        tail -n "$DIGEST_KEEP" "$batch" > "$batch.tmp" && mv -f "$batch.tmp" "$batch" || return 1
-        for d in "${dests[@]}"; do c="${got[$d]:-0}"; got["$d"]=$(( c > drop ? c - drop : 0 )); done
-        digest_sent_save "$sent"
-        log warning msg="a destination keeps failing; dropped the oldest summary events" dropped="$drop" kept="$DIGEST_KEEP"
-    fi
-    return 1
+    spool_finish "${dests[@]}" || return 1
+    return "$rc"
 }
 
-# digest_sent_save FILE: write the counts of the current destinations (got, dests).
-digest_sent_save() {
-    local d
-    for d in "${dests[@]}"; do [[ -z "${got[$d]:-}" ]] || printf '%s %s\n' "${got[$d]}" "$d"; done > "$1.tmp" \
-        && mv -f "$1.tmp" "$1"
-}
-
-# digest_send BATCH FROM DEST: one message to DEST for the batch lines after
-# the first FROM.
+# digest_send DEST: one message to DEST for the events in the batch lines it
+# has not had (spool_pending). Returns 1, nothing sent, if there is no event to
+# show or it cannot be rendered.
 digest_send() {
-    local slice n alerts title body
-    slice="$(tail -n "+$(( $2 + 1 ))" "$1")"
-    n="$(jq -s length <<<"$slice")"
-    alerts="$(jq -s 'map(select(.level != "info")) | length' <<<"$slice")"
+    local raw slice n alerts title body
+    # one condition: errexit is off here, since digest_flush tests the result.
+    # The body: alerts first, with their full text; then the rest, one line each.
+    if ! { raw="$(spool_pending "$1")" && slice="$(digest_events <<<"$raw")" \
+        && n="$(jq -s length <<<"$slice")" && (( n )) \
+        && alerts="$(jq -s 'map(select(.level != "info")) | length' <<<"$slice")" \
+        && body="$(jq -rs '
+            (map(select(.level != "info")) | map("\(.t) \(.app): \(.subject)\n    \(.body)")) +
+            (map(select(.level == "info")) | map("\(.t) \(.app): \(.subject)"))
+            | join("\n")' <<<"$slice")" && [[ -n "$body" ]]; }; then
+        log warning msg="no readable summary in the batch; not sent, batch kept" dest="$1"
+        return 1
+    fi
+    local dropped=$(( $(wc -l <<<"$raw") - n ))
+    (( ! dropped )) || log warning msg="dropped unreadable summary lines" lines="$dropped" dest="$1"
     title="$(host_name): $n event$( (( n == 1 )) || echo s)$( (( alerts == 0 )) || echo ", $alerts need attention")"
-    # Alerts first, with their full text; then the rest, one line each.
-    body="$(jq -rs '
-        (map(select(.level != "info")) | map("\(.t) \(.app): \(.subject)\n    \(.body)")) +
-        (map(select(.level == "info")) | map("\(.t) \(.app): \(.subject)"))
-        | join("\n")' <<<"$slice")"
-    deliver_to "$3" "$title" "$body" "relrotate status" && log info event=digest-sent events="$n" dest="$3"
+    deliver_to "$1" "$title" "$body" "relrotate status" && log info event=digest-sent events="$n" dest="$1"
 }

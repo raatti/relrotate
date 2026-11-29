@@ -16,6 +16,7 @@ CURL="${RELROTATE_CURL:-curl}"
 MAIL_TO="" MAIL_FROM="" GITHUB_TOKEN_FILE="" GITEA_TOKEN_FILE="" GITEA_TOKEN_HOSTS="" CURL_OPTS=()
 # shellcheck disable=SC2034  # MIN_AGE_DAYS: recipe default, read in source.sh
 NOTIFY=() NOTIFY_POLICY="each" MIN_AGE_DAYS=0
+MAIL_TO_DEFAULT=0   # 1: MAIL_TO is root only because the config names nobody
 
 # One key=value line per event: easy to read in the journal, easy to parse in
 # Loki (| logfmt). Goes to stderr; systemd puts it in the journal.
@@ -52,6 +53,12 @@ load_global_conf() {
         # shellcheck disable=SC1090
         . "$conf"
     fi
+    # Here, so every reader sees the effective value: empty is root, none is no mail.
+    # shellcheck disable=SC2034  # MAIL_TO_DEFAULT: read in relrotate (setup, doctor)
+    case "${MAIL_TO:-}" in
+        "") MAIL_TO=root MAIL_TO_DEFAULT=1 ;;
+        none) MAIL_TO="" ;;
+    esac
     case "$NOTIFY_POLICY" in each|failures|digest) ;; *) die 2 "NOTIFY_POLICY must be each|failures|digest" ;; esac
     local d
     for d in "${NOTIFY[@]+"${NOTIFY[@]}"}"; do
@@ -77,7 +84,14 @@ require_tools() {
 }
 
 acquire_lock() {
-    exec 9>"$STATE_DIR/lock"
+    # bash's own error line stays: it says why (read-only, permission, full).
+    if ! exec 9>"$STATE_DIR/lock"; then
+        log err msg="$APP: cannot open the lock file $STATE_DIR/lock; nothing was done"
+        # No dedupe: its marker could not be trusted to be written or cleared here.
+        (( DRY_RUN )) || notify "cannot open the lock file, nothing done" \
+            "relrotate could not open $STATE_DIR/lock for $APP (full or read-only filesystem, or no permission?). Nothing was done. Every run mails this until the lock file can be opened."
+        exit 1
+    fi
     flock -n 9 || die 1 "$APP: another relrotate run holds the lock"
 }
 
@@ -249,7 +263,7 @@ run_healthcheck() {
             HEALTHY=1; return 0
         fi
         log debug msg="health check attempt $i failed"
-        sleep "$HEALTH_DELAY"
+        (( i == HEALTH_RETRIES )) || sleep "$HEALTH_DELAY"
     done
     log err event=unhealthy attempts="$HEALTH_RETRIES"
 }

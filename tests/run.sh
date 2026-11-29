@@ -354,6 +354,8 @@ check "update fails" bash -c "! '$RR' update web 2>/dev/null"
 check "symlink rolled back to 1.2.3" test "$(readlink "$T/www/demo")" = "$T/www/demo-releases/1.2.3"
 check "installed state not advanced" test ! -e "$T/state/web/installed"
 check "mail: rolled back" grep -q 'rolled back to 1.2.3' "$T/log/mail"
+check "no wait after the last failed attempt (#141)" test "$(bash -c ". '$here/../lib/common.sh'; log() { :; }; health_once() { HEALTH_OK=0; }; sleep() { echo slept; }
+    HEALTH_RETRIES=3 HEALTH_DELAY=5; run_healthcheck" | wc -l)" = 2
 
 section "every update step that fails is caught"
 for hook in post_extract pre_update; do
@@ -863,6 +865,23 @@ check "update after recovery succeeds" "$RR" update web
 check "success overwrites last-result" grep -q '^updated' "$T/state/web/last-result"
 STUB_RELEASES="$T/rel-empty.json" "$RR" update web >/dev/null 2>&1 || true
 check "a new failure after a success mails again" test "$(grep -c 'release check failed' "$T/log/mail")" = 2
+# A directory in place of NAME.tmp fails that one state write (#179): NAME MAILS-IN-TWO-RUNS
+while read -r m mails; do
+    reset_logs; web_install_old; mkdir -p "$T/state/web/$m.tmp"
+    rc=0; out="$(STUB_RELEASES="$T/rel-empty.json" "$RR" update web 2>&1)" || rc=$?
+    check "the $m write fails: exit 1, logged (#179)" bash -c "[[ $rc == 1 ]] && grep -q 'event=state-write-failed marker=$m' <<<\"\$1\"" _ "$out"
+    check "  mailed, naming the failed write" bash -c "grep -q '^Subject:.*release check failed' '$T/log/mail' && grep -q 'Could not write $m in ' '$T/log/mail'"
+    STUB_RELEASES="$T/rel-empty.json" "$RR" update web >/dev/null 2>&1 || true
+    check "  mails after two failing runs: $mails" test "$(grep -c '^Subject:.*release check failed' "$T/log/mail")" = "$mails"
+    rm -r "$T/state/web/$m.tmp"; : > "$T/log/mail"
+    STUB_RELEASES="$T/rel-empty.json" "$RR" update web >/dev/null 2>&1 || true
+    STUB_RELEASES="$T/rel-empty.json" "$RR" update web >/dev/null 2>&1 || true
+    check "  writable again: $(( mails - 1 )) more mail(s) in two runs, then deduplicated" \
+        test "$(grep -c '^Subject:.*release check failed' "$T/log/mail")" = "$(( mails - 1 ))"
+done <<'END'
+check-failed 2
+last-result 1
+END
 reset_logs; web_install_old
 STUB_RELEASES="$T/rel-notags.json" "$RR" update web >/dev/null 2>&1 && rc=0 || rc=$?
 check "2 releases, 0 usable: update exits 1 (got $rc)" test "$rc" = 1
@@ -918,6 +937,10 @@ check "state: state_set writes the value, leaves no .tmp" st 'state_set skip 1.2
 check "state: incomplete blocks and names the version; held and unhealthy answer too" st 'state_set incomplete 1.0.0; state_set held why; state_set unhealthy 1.1.0; [[ "$(state_blocked)" == 1.0.0 ]]; state_has held; [[ "$(state_get unhealthy)" == 1.1.0 ]]'
 # shellcheck disable=SC2016  # expands in the child shell
 check "state: state_clear removes markers, absent ones are fine" st 'state_clear incomplete held nothing-here; { ! state_blocked || exit 1; }; { ! state_has held || exit 1; }; state_has unhealthy'
+# shellcheck disable=SC2016  # expands in the child shell
+check "state: a failed write returns 1 and leaves no .tmp (#214)" st 'trap "" XFSZ; { ! ( ulimit -f 0; state_set skip x ) || exit 1; }; [[ -z "$(ls "$STATE_DIR"/*.tmp 2>/dev/null)" ]]'
+# shellcheck disable=SC2016  # expands in the child shell
+check "state: a directory at NAME fails the write (#214)" st 'mkdir "$STATE_DIR/previous"; { ! state_set previous x || exit 1; }; [[ -z "$(ls -A "$STATE_DIR/previous")" && ! -e "$STATE_DIR/previous.tmp" ]]'
 rm -rf "$T/st"
 
 section "layout seam: a fourth adapter drives the transaction"
@@ -925,7 +948,7 @@ section "layout seam: a fourth adapter drives the transaction"
 # steps around the layout are stubbed, notify lands in $STATE_DIR/alert.
 lt() {
     bash -c "set -Eeuo pipefail; LIB_DIR='$here/../lib'; STATE_DIR='$T/lt'; rm -rf \"\$STATE_DIR\"; mkdir -p \"\$STATE_DIR\"
-        . '$here/../lib/state.sh'; . '$here/../lib/outcome.sh'; . '$here/../lib/layout.sh'; . '$here/../lib/transaction.sh'
+        . '$here/../lib/state.sh'; . '$here/../lib/marks.sh'; . '$here/../lib/outcome.sh'; . '$here/../lib/layout.sh'; . '$here/../lib/transaction.sh'
         log() { :; }; notify() { printf '%s\n' \"\$1\" > \"\$STATE_DIR/alert\"; }
         run_hook() { HOOK_RC=0; }; restart_service() { :; }; run_healthcheck() { HEALTHY=1; }
         doctor_ok() { echo \"ok \$1\"; }; doctor_note() { :; }; doctor_bad() { echo \"bad \$1\"; }
@@ -933,7 +956,7 @@ lt() {
         layout_fake_stage() { :; }; layout_fake_flip() { :; }; layout_fake_prune() { :; }; layout_fake_sweep() { :; }
         layout_fake_revert() { echo \"\$1\" > \"\$STATE_DIR/reverted\"; }
         layout_fake_doctor() { doctor_ok fake-paths; }
-        LAYOUT=fake APP=a VERSION=2.0 OLD_VERSION=1.0 DRY_RUN=0 TARGET=/t RELEASE_DIR=/t/2.0 POLICY=minor
+        LAYOUT=fake APP=a VERSION=2.0 OLD_VERSION=1.0 DRY_RUN=0 TARGET=/t RELEASE_DIR=/t/2.0 POLICY=minor ON_SECURITY_FAILURE=rollback
         $1; $2"
 }
 # shellcheck disable=SC2016  # expands in the child shell
@@ -943,40 +966,167 @@ check "seam: stage 3 records already live, exits 1, flips nothing" lt 'layout_fa
 check "seam: stage 1 is a plain failure, nothing changed" lt 'layout_fake_stage() { return 1; }' '{ ! ( transaction_apply ) >/dev/null 2>&1 || exit 1; }; [[ "$(state_get last-result)" == "failed 2.0 (staging failed), nothing changed" ]]'
 check "seam: flip 2 reverts through the adapter" lt 'layout_fake_flip() { return 2; }' '{ ! ( transaction_apply ) >/dev/null 2>&1 || exit 1; }; [[ "$(cat "$STATE_DIR/reverted")" == 1.0 ]]; [[ "$(state_get last-result)" == "failed 2.0 (flip failed half-way), rolled back to 1.0" ]]'
 check "seam: a good flip installs" lt 'state_set installed 1.0' '( transaction_apply ) >/dev/null 2>&1; [[ "$(state_get installed)" == 2.0 ]]; [[ "$(state_get last-result)" == "updated 1.0 -> 2.0" ]]'
+check "seam: only an adapter with a maintenance op supports it (not binary, container or fake)" lt ':' 'for LAYOUT in binary container fake; do { ! layout_supports maintenance || exit 1; }; done; LAYOUT=symlink; layout_supports maintenance'
+check "seam: a failed security release calls the adapter's maintenance op, no revert" lt 'ON_SECURITY_FAILURE=maintenance; release_is_security() { :; }; run_healthcheck() { HEALTHY=0; }; layout_fake_maintenance() { touch "$STATE_DIR/page"; }' '{ ! ( transaction_apply ) >/dev/null 2>&1 || exit 1; }; [[ -e "$STATE_DIR/page" && ! -e "$STATE_DIR/reverted" && "$(state_get maintenance)" == 2.0 ]]'
+check "seam: layout maintenance on symlink points TARGET at the page" lt 'LAYOUT=symlink TARGET="$STATE_DIR/live" RELEASES_DIR="$STATE_DIR/releases" OWNER=; selinux_on() { return 1; }' 'layout maintenance; [[ "$(readlink "$TARGET")" == "$RELEASES_DIR/.maintenance" && -s "$TARGET/index.html" ]]'
+# One line per revert: layout rc, hook rc, restart rc, healthy; then CASE|PROBLEMS.
+check "seam: revert_to hands over one case and the problem text" lt 'layout_fake_revert() { return $r; }; run_hook() { HOOK_RC=$h; }; restart_service() { return $s; }; run_healthcheck() { HEALTHY=$ok; }' 'while read -r r h s ok want; do revert_to 1.0; [[ "$REVERT_CASE|$REVERT_PROBLEMS" == "$want" ]] || { echo "$r $h $s $ok: $REVERT_CASE|$REVERT_PROBLEMS"; exit 1; }; done <<END
+0 0 0 1 clean|
+0 1 0 1 problems|on_rollback hook failed
+0 0 1 1 problems|restart failed
+0 1 1 0 unhealthy|on_rollback hook failed; restart failed; health check failed
+2 0 0 1 incomplete|switching back to 1.0 incomplete
+2 0 0 0 incomplete|switching back to 1.0 incomplete; health check failed
+1 1 1 0 unswitched|switching back to 1.0 failed
+END'
+# A container flip that fails on its first quadlet; the tags file: moved tags put back.
+ctr='LAYOUT=container; CONTAINERS=("$STATE_DIR/a.container|img"); expand() { echo img; }; rewrite_image() { return 1; }; quadlet_put() { :; }; systemctl_for_app() { :; }; unmove_tags() { touch "$STATE_DIR/tags"; }'
+check "seam: container flip failed, quadlets restored: 1 (nothing changed), tags put back" lt "$ctr" 'rc=0; layout flip || rc=$?; [[ $rc == 1 && -e "$STATE_DIR/tags" ]]'
+check "seam: container flip failed, restore failed: 2, tags left alone" lt "$ctr; quadlet_put() { return 1; }" 'rc=0; layout flip || rc=$?; [[ $rc == 2 && ! -e "$STATE_DIR/tags" ]]'
+check "seam: container flip failed, reload after restore failed: 2" lt "$ctr; systemctl_for_app() { return 1; }" 'rc=0; layout flip || rc=$?; [[ $rc == 2 && ! -e "$STATE_DIR/tags" ]]'
 }
 rm -rf "$T/lt"
 
 section "outcome module: the table of revert results"
-# oc 'REVERT_*=... state...' 'function' 'asserts': fresh STATE_DIR, notify and
+# oc 'REVERT_CASE=... state...' 'function' 'asserts': fresh STATE_DIR, notify and
 # log stubbed; the alert title lands in $STATE_DIR/alert, the record in last-result.
 oc() {
     bash -c "set -Eeuo pipefail; STATE_DIR='$T/oc'; rm -rf \"\$STATE_DIR\"; mkdir -p \"\$STATE_DIR\"
-        . '$here/../lib/state.sh'; . '$here/../lib/outcome.sh'
+        . '$here/../lib/state.sh'; . '$here/../lib/marks.sh'; . '$here/../lib/outcome.sh'
         log() { :; }; commit_result() { state_set last-result \"\$1\"; }
         notify() { printf '%s\n' \"\$1\" > \"\$STATE_DIR/alert\"; }
         APP=a VERSION=2.0 OLD_VERSION=1.0
         $1; $2; $3"
 }
-rv='REVERT_SWITCHED=1 REVERT_INCOMPLETE=0 REVERT_UNHEALTHY=0 REVERT_PROBLEMS='
 # shellcheck disable=SC2016  # expands in the child shell
 {
-check "update revert, clean: rolled back, no markers, healthy" oc "$rv; state_set unhealthy 9" 'outcome_update_reverted why' '[[ "$(state_get last-result)" == "failed 2.0 (why), rolled back to 1.0" ]]; [[ "$(state_get alert)" == "FAILED 2.0, rolled back to 1.0" ]]; { ! state_has unhealthy || exit 1; }; { ! state_blocked || exit 1; }'
-check "update revert, hook problem only: not unhealthy, not blocked" oc "$rv'on_rollback hook failed'" 'outcome_update_reverted why' '[[ "$(state_get last-result)" == "failed 2.0 (why), rolled back to 1.0; on_rollback hook failed" ]]; [[ "$(state_get alert)" == "FAILED 2.0, rolled back to 1.0 with problems" ]]; { ! state_has unhealthy || exit 1; }; { ! state_blocked || exit 1; }'
-check "update revert, health check failed: ROLLBACK ALSO FAILED, unhealthy marked" oc "$rv'restart failed; health check failed'; REVERT_UNHEALTHY=1" 'outcome_update_reverted why' '[[ "$(state_get last-result)" == "failed 2.0 (why), ROLLBACK ALSO FAILED: restart failed; health check failed" ]]; [[ "$(state_get alert)" == "FAILED 2.0 and ROLLBACK FAILED" ]]; [[ "$(state_get unhealthy)" == 1.0 ]]; { ! state_blocked || exit 1; }'
-check "update revert, incomplete: blocks updates (flip failed half-way)" oc "$rv'switching back to 1.0 incomplete'; REVERT_INCOMPLETE=1" 'outcome_update_reverted "flip failed half-way"' '[[ "$(state_blocked)" == 1.0 ]]; [[ "$(state_get last-result)" == "failed 2.0 (flip failed half-way), ROLLBACK INCOMPLETE: switching back to 1.0 incomplete; updates blocked until: relrotate rollback a" ]]; [[ "$(state_get alert)" == "FAILED 2.0 and ROLLBACK INCOMPLETE" ]]'
-check "update revert, nothing switched: blocks updates, files still on new version" oc "REVERT_SWITCHED=0 REVERT_INCOMPLETE=0 REVERT_UNHEALTHY=0 REVERT_PROBLEMS='switching back to 1.0 failed'" 'outcome_update_reverted why' '[[ "$(state_blocked)" == 1.0 ]]; [[ "$(state_get last-result)" == "failed 2.0 (why), ROLLBACK FAILED, files still (partly) on 2.0: switching back to 1.0 failed; updates blocked until: relrotate rollback a" ]]; [[ "$(state_get alert)" == "FAILED 2.0 and ROLLBACK FAILED" ]]'
+check "update revert, clean: rolled back, no markers, healthy" oc "REVERT_CASE=clean REVERT_PROBLEMS=; state_set unhealthy 9" 'outcome_update_reverted why' '[[ "$(state_get last-result)" == "failed 2.0 (why), rolled back to 1.0" ]]; [[ "$(state_get alert)" == "FAILED 2.0, rolled back to 1.0" ]]; { ! state_has unhealthy || exit 1; }; { ! state_blocked || exit 1; }'
+check "update revert, hook problem only: not unhealthy, not blocked" oc "REVERT_CASE=problems REVERT_PROBLEMS='on_rollback hook failed'" 'outcome_update_reverted why' '[[ "$(state_get last-result)" == "failed 2.0 (why), rolled back to 1.0; on_rollback hook failed" ]]; [[ "$(state_get alert)" == "FAILED 2.0, rolled back to 1.0 with problems" ]]; { ! state_has unhealthy || exit 1; }; { ! state_blocked || exit 1; }'
+check "update revert, health check failed: ROLLBACK ALSO FAILED, unhealthy marked" oc "REVERT_CASE=unhealthy REVERT_PROBLEMS='restart failed; health check failed'" 'outcome_update_reverted why' '[[ "$(state_get last-result)" == "failed 2.0 (why), ROLLBACK ALSO FAILED: restart failed; health check failed" ]]; [[ "$(state_get alert)" == "FAILED 2.0 and ROLLBACK FAILED" ]]; [[ "$(state_get unhealthy)" == 1.0 ]]; { ! state_blocked || exit 1; }'
+check "update revert, incomplete: blocks updates (flip failed half-way)" oc "REVERT_CASE=incomplete REVERT_PROBLEMS='switching back to 1.0 incomplete'" 'outcome_update_reverted "flip failed half-way"' '[[ "$(state_blocked)" == 1.0 ]]; [[ "$(state_get last-result)" == "failed 2.0 (flip failed half-way), ROLLBACK INCOMPLETE: switching back to 1.0 incomplete; updates blocked until: relrotate rollback a" ]]; [[ "$(state_get alert)" == "FAILED 2.0 and ROLLBACK INCOMPLETE" ]]'
+check "update revert, nothing switched: blocks updates, files still on new version" oc "REVERT_CASE=unswitched REVERT_PROBLEMS='switching back to 1.0 failed'" 'outcome_update_reverted why' '[[ "$(state_blocked)" == 1.0 ]]; [[ "$(state_get last-result)" == "failed 2.0 (why), ROLLBACK FAILED, files still (partly) on 2.0: switching back to 1.0 failed; updates blocked until: relrotate rollback a" ]]; [[ "$(state_get alert)" == "FAILED 2.0 and ROLLBACK FAILED" ]]'
+check "update revert: maintenance goes only when the old version is live again (#160)" oc ':' 'for c in "clean " "problems hook" "unhealthy health" "incomplete partly" "unswitched failed"; do read -r REVERT_CASE REVERT_PROBLEMS <<<"$c"; state_set maintenance 2.0; outcome_update_reverted why; if [[ $REVERT_CASE != incomplete && $REVERT_CASE != unswitched ]]; then ! state_has maintenance || exit 1; else state_has maintenance || exit 1; fi; done' ':'
+check "the case alone decides the unhealthy mark, not the problem text" oc 'REVERT_PROBLEMS="health check failed"' 'for REVERT_CASE in clean problems unhealthy; do state_set unhealthy 9; outcome_update_reverted why; if [[ $REVERT_CASE == unhealthy ]]; then [[ "$(state_get unhealthy)" == 1.0 ]]; else ! state_has unhealthy || exit 1; fi; done' ':'
+check "update revert that blocks: incomplete, then maintenance, then the result; a failed first write stops there" oc 'REVERT_PROBLEMS=x; state_set maintenance 3.0; state_set() { echo "$1" >> "$STATE_DIR/order"; [[ "$1" != "${full:-}" ]] || return 1; printf "%s\n" "$2" > "$STATE_DIR/$1"; }' 'for REVERT_CASE in incomplete unswitched; do rm -f "$STATE_DIR/order"; outcome_update_reverted why; [[ "$(tr "\n" " " < "$STATE_DIR/order")" == "incomplete maintenance last-result " ]]; done; full=incomplete; rm "$STATE_DIR/order" "$STATE_DIR/last-result"; outcome_update_reverted why; [[ "$(< "$STATE_DIR/order")" == incomplete && ! -e "$STATE_DIR/last-result" ]]' ':'
 check "before the flip: nothing changed, no markers" oc "VERSION=3.0" 'outcome_nothing_changed "staging failed"' '[[ "$(state_get last-result)" == "failed 3.0 (staging failed), nothing changed" ]]; [[ "$(state_get alert)" == "update to 3.0 failed before install" ]]; { ! state_blocked || exit 1; }'
-check "rollback, clean: installed/previous/skip move, incomplete cleared, no alert" oc "$rv; state_set incomplete 1.0; state_set installed 2.0" 'outcome_rollback >/dev/null' '[[ "$(state_get installed)" == 1.0 ]]; [[ "$(state_get previous)" == 2.0 ]]; [[ "$(state_get skip)" == 2.0 ]]; { ! state_blocked || exit 1; }; [[ "$(state_get last-result)" == "manual rollback 2.0 -> 1.0" ]]; [[ ! -e "$STATE_DIR/alert" ]]'
-check "rollback, finishing an incomplete one (same version): no skip" oc "$rv; VERSION=1.0; state_set incomplete 1.0" 'outcome_rollback >/dev/null' '[[ "$(state_get last-result)" == "finished rollback to 1.0" ]]; { ! state_has skip || exit 1; }; { ! state_blocked || exit 1; }'
-check "rollback killed after its first state write: skip already names the version rolled away from" oc "$rv; state_set incomplete 1.0; state_set installed 2.0; n=0; state_set() { n=\$((n+1)); (( n < 2 )) || exit 137; printf '%s\n' \"\$2\" > \"\$STATE_DIR/\$1\"; }" '( outcome_rollback >/dev/null ) || true' '[[ "$(state_get skip)" == 2.0 ]]'
-check "rollback, hook problem: switched, healthy, exit 1" oc "$rv'restart failed'" '{ ! outcome_rollback 2>/dev/null || exit 1; }' '[[ "$(state_get installed)" == 1.0 ]]; [[ "$(state_get last-result)" == "manual rollback 2.0 -> 1.0, with problems: restart failed" ]]; [[ "$(state_get alert)" == "manual rollback to 1.0: with problems" ]]; { ! state_has unhealthy || exit 1; }'
-check "rollback, health check failed: switched and unhealthy marked" oc "$rv'health check failed'; REVERT_UNHEALTHY=1" '{ ! outcome_rollback 2>/dev/null || exit 1; }' '[[ "$(state_get installed)" == 1.0 ]]; [[ "$(state_get unhealthy)" == 1.0 ]]; [[ "$(state_get last-result)" == "manual rollback 2.0 -> 1.0, UNHEALTHY: health check failed" ]]; [[ "$(state_get alert)" == "manual rollback to 1.0: UNHEALTHY" ]]'
-check "rollback, incomplete: installed untouched, updates blocked" oc "$rv'switching back to 1.0 incomplete'; REVERT_INCOMPLETE=1; state_set installed 2.0" '{ ! outcome_rollback 2>/dev/null || exit 1; }' '[[ "$(state_get installed)" == 2.0 ]]; [[ "$(state_blocked)" == 1.0 ]]; [[ "$(state_get alert)" == "manual rollback to 1.0 INCOMPLETE" ]]'
-check "rollback, nothing switched: installed untouched, not blocked" oc "REVERT_SWITCHED=0 REVERT_INCOMPLETE=0 REVERT_UNHEALTHY=0 REVERT_PROBLEMS='no such version'; state_set installed 2.0" '{ ! outcome_rollback 2>/dev/null || exit 1; }' '[[ "$(state_get installed)" == 2.0 ]]; { ! state_blocked || exit 1; }; [[ "$(state_get last-result)" == "manual rollback to 1.0 FAILED (no such version); 2.0 still live" ]]; [[ "$(state_get alert)" == "manual rollback to 1.0 FAILED" ]]'
-check "rollback, retry that changed nothing: stays blocked" oc "REVERT_SWITCHED=0 REVERT_INCOMPLETE=0 REVERT_UNHEALTHY=0 REVERT_PROBLEMS='no such version'; state_set incomplete 1.0" '{ ! outcome_rollback 2>/dev/null || exit 1; }' '[[ "$(state_blocked)" == 1.0 ]]; [[ "$(state_get alert)" == "manual rollback to 1.0 still INCOMPLETE" ]]'
+check "rollback, clean: installed/previous/skip move, incomplete cleared, no alert" oc "REVERT_CASE=clean REVERT_PROBLEMS=; state_set incomplete 1.0; state_set installed 2.0" 'outcome_rollback >/dev/null' '[[ "$(state_get installed)" == 1.0 ]]; [[ "$(state_get previous)" == 2.0 ]]; [[ "$(state_get skip)" == 2.0 ]]; { ! state_blocked || exit 1; }; [[ "$(state_get last-result)" == "manual rollback 2.0 -> 1.0" ]]; [[ ! -e "$STATE_DIR/alert" ]]'
+check "rollback, finishing an incomplete one (same version): no skip" oc "REVERT_CASE=clean REVERT_PROBLEMS=; VERSION=1.0; state_set incomplete 1.0" 'outcome_rollback >/dev/null' '[[ "$(state_get last-result)" == "finished rollback to 1.0" ]]; { ! state_has skip || exit 1; }; { ! state_blocked || exit 1; }'
+check "rollback killed after its first state write: skip already names the version rolled away from" oc "REVERT_CASE=clean REVERT_PROBLEMS=; state_set incomplete 1.0; state_set installed 2.0; n=0; state_set() { n=\$((n+1)); (( n < 2 )) || exit 137; printf '%s\n' \"\$2\" > \"\$STATE_DIR/\$1\"; }" '( outcome_rollback >/dev/null ) || true' '[[ "$(state_get skip)" == 2.0 ]]'
+check "rollback, hook problem: switched, healthy, exit 1" oc "REVERT_CASE=problems REVERT_PROBLEMS='restart failed'" '{ ! outcome_rollback 2>/dev/null || exit 1; }' '[[ "$(state_get installed)" == 1.0 ]]; [[ "$(state_get last-result)" == "manual rollback 2.0 -> 1.0, with problems: restart failed" ]]; [[ "$(state_get alert)" == "manual rollback to 1.0: with problems" ]]; { ! state_has unhealthy || exit 1; }'
+check "rollback, health check failed: switched and unhealthy marked" oc "REVERT_CASE=unhealthy REVERT_PROBLEMS='health check failed'" '{ ! outcome_rollback 2>/dev/null || exit 1; }' '[[ "$(state_get installed)" == 1.0 ]]; [[ "$(state_get unhealthy)" == 1.0 ]]; [[ "$(state_get last-result)" == "manual rollback 2.0 -> 1.0, UNHEALTHY: health check failed" ]]; [[ "$(state_get alert)" == "manual rollback to 1.0: UNHEALTHY" ]]'
+check "rollback, problems and unhealthy: the same stderr line, exit 1" oc 'REVERT_PROBLEMS=x' 'for REVERT_CASE in problems unhealthy; do rc=0; err="$(outcome_rollback 2>&1 >/dev/null)" || rc=$?; [[ $rc == 1 && "$err" == "a: rolled back to 1.0, but x." ]]; done' ':'
+check "rollback, incomplete: installed untouched, updates blocked" oc "REVERT_CASE=incomplete REVERT_PROBLEMS='switching back to 1.0 incomplete'; state_set installed 2.0" '{ ! outcome_rollback 2>/dev/null || exit 1; }' '[[ "$(state_get installed)" == 2.0 ]]; [[ "$(state_blocked)" == 1.0 ]]; [[ "$(state_get alert)" == "manual rollback to 1.0 INCOMPLETE" ]]'
+check "rollback, nothing switched: installed untouched, not blocked" oc "REVERT_CASE=unswitched REVERT_PROBLEMS='no such version'; state_set installed 2.0" '{ ! outcome_rollback 2>/dev/null || exit 1; }' '[[ "$(state_get installed)" == 2.0 ]]; { ! state_blocked || exit 1; }; [[ "$(state_get last-result)" == "manual rollback to 1.0 FAILED (no such version); 2.0 still live" ]]; [[ "$(state_get alert)" == "manual rollback to 1.0 FAILED" ]]'
+check "rollback, retry that changed nothing: stays blocked" oc "REVERT_CASE=unswitched REVERT_PROBLEMS='no such version'; state_set incomplete 1.0" '{ ! outcome_rollback 2>/dev/null || exit 1; }' '[[ "$(state_blocked)" == 1.0 ]]; [[ "$(state_get alert)" == "manual rollback to 1.0 still INCOMPLETE" ]]'
 check "recheck: passes again clears unhealthy, still failing keeps it" oc "state_set unhealthy 1.0; HEALTHY=1" 'outcome_recheck 1.0' '{ ! state_has unhealthy || exit 1; }; [[ "$(state_get alert)" == "1.0 healthy again" ]]; HEALTHY=0; state_set unhealthy 1.0; outcome_recheck 1.0; state_has unhealthy; [[ "$(state_get last-result)" == "still UNHEALTHY: 1.0 fails"* ]]'
 }
 rm -rf "$T/oc"
+
+section "state write policy: the transaction phase decides what a failed write does"
+# wp PHASE CALL: CALL with a write (skip) and a removal (held) that fail, a
+# directory in the way, also as root; prints log lines, alerts, then rc and
+# phase. PHASE "-" leaves TXN_PHASE unset.
+wp() {
+    bash -c "set -Eeuo pipefail; STATE_DIR='$T/wp'; rm -rf \"\$STATE_DIR\"; mkdir -p \"\$STATE_DIR/skip.tmp\" \"\$STATE_DIR/held\" \"\$STATE_DIR/last-result.tmp\"
+        . '$here/../lib/state.sh'; . '$here/../lib/outcome.sh'; . '$here/../lib/transaction.sh'
+        log() { echo \"log \$*\"; }; notify() { echo \"alert \$1|\$2\"; }
+        APP=a; unset TXN_PHASE; [[ $1 == - ]] || TXN_PHASE=$1
+        state_on_disk 'the new files'
+        rc=0; $2 || rc=\$?; echo \"rc \$rc \${TXN_PHASE:-unset}\""
+}
+# alerted VERB NAME [LOST]: what an alerted failure prints, up to the rc line.
+alerted() {
+    printf '%s\n' "log err event=state-write-failed marker=$2 live=the new files recorded=none" \
+        "alert state write FAILED for a, the new files is on disk|relrotate could not $1 $2 in $T/wp (full or read-only filesystem?). On disk: the new files. The state says nothing.${3:-} Fix the filesystem, check what runs, then run: relrotate adopt a <version> (the version that is live)." \
+        "rc 1 done"
+}
+for p in - pre; do
+    ph="$p"; [[ "$p" != - ]] || ph="unset"
+    check "phase $ph: a failed write and removal are logged, rc 1, no alert" test \
+        "$(wp "$p" 'state_write skip 1.0'; wp "$p" 'state_remove held')" = \
+        "$(printf 'log err event=state-write-failed marker=%s\nrc 1 %s\n' skip "$ph" held "$ph")"
+done
+for p in switched "done"; do
+    check "phase $p: logged and alerted with what is on disk, rc 1" test \
+        "$(wp "$p" 'state_write skip 1.0'; wp "$p" 'state_remove held')" = "$(alerted write skip; alerted remove held)"
+done
+check "commit_result alerts in pre too, with the result that was not recorded" test \
+    "$(wp pre 'commit_result lost')" = "$(alerted write last-result ' Not recorded: lost.')"
+rm -rf "$T/wp"
+
+section "marks module: which event clears which mark, the rollback target"
+# mk 'setup' 'asserts': fresh STATE_DIR; $all sets every failure mark, left
+# prints the ones still set; die prints its message and exits 1. The rollback
+# checks feed rollback_target into outcome_rollback (a clean revert), as
+# cmd_rollback does.
+mk() {
+    bash -c "set -Eeuo pipefail; STATE_DIR='$T/mk'; rm -rf \"\$STATE_DIR\"; mkdir -p \"\$STATE_DIR\"
+        . '$here/../lib/state.sh'; . '$here/../lib/marks.sh'; . '$here/../lib/outcome.sh'
+        log() { :; }; commit_result() { state_set last-result \"\$1\"; }; notify() { :; }
+        die() { shift; echo \"\$*\"; exit 1; }
+        left() { local m o=''; for m in incomplete maintenance unhealthy failed-notified skip; do if state_has \$m; then o+=\"\$m \"; fi; done; echo \"\${o% }\"; }
+        APP=a REVERT_CASE=clean REVERT_PROBLEMS=
+        $1; $2"
+}
+# shellcheck disable=SC2016  # expands in the child shell
+all='for m in incomplete maintenance unhealthy failed-notified skip; do state_set $m 9; done'
+# shellcheck disable=SC2016  # expands in the child shell
+{
+check "marks: updated leaves incomplete and skip" mk "$all" 'marks_clear updated; [[ "$(left)" == "incomplete skip" ]]'
+check "marks: rolled-back leaves unhealthy (set_health owns it) and skip" mk "$all" 'marks_clear rolled-back; [[ "$(left)" == "unhealthy skip" ]]'
+check "marks: adopted leaves only skip" mk "$all" 'marks_clear adopted; [[ "$(left)" == skip ]]'
+check "marks: history clears only failed-notified" mk "$all" 'marks_clear history; [[ "$(left)" == "incomplete maintenance unhealthy skip" ]]'
+check "marks: unskip clears only skip" mk "$all" 'marks_clear unskip; [[ "$(left)" == "incomplete maintenance unhealthy failed-notified" ]]'
+check "marks: reverted clears maintenance and its alert key (#160)" mk "$all" 'marks_clear reverted; [[ "$(left)" == "incomplete unhealthy skip" ]]'
+check "marks: an unknown event returns 2 and clears nothing" mk "$all" 'rc=0; marks_clear bogus 2>/dev/null || rc=$?; [[ $rc == 2 && "$(left)" == "incomplete maintenance unhealthy failed-notified skip" ]]'
+check "target: incomplete wins over previous" mk 'state_set incomplete 1.0; state_set previous 2.0' 'rollback_target 2.5; [[ "$VERSION $OLD_VERSION" == "2.5 1.0" ]]'
+check "target: incomplete with maintenance leaves the failed release (#150)" mk 'state_set incomplete 1.0; state_set maintenance 3.0; state_set previous 2.0' 'rollback_target 1.0; [[ "$VERSION $OLD_VERSION" == "3.0 1.0" ]]'
+check "target: incomplete naming the failed release goes to installed instead (#149)" mk 'state_set incomplete 3.0; state_set maintenance 3.0; state_set installed 2.0' 'rollback_target 3.0; [[ "$VERSION $OLD_VERSION" == "3.0 2.0" ]]'
+check "target: incomplete with the live version unknown still retries" mk 'state_set incomplete 1.0' 'rollback_target ""; [[ "$VERSION|$OLD_VERSION" == "|1.0" ]]'
+check "target: maintenance goes from the release back to the recorded version" mk 'state_set maintenance 3.0; state_set installed 2.0; state_set previous 1.0' 'rollback_target ""; [[ "$VERSION $OLD_VERSION" == "3.0 2.0" ]]'
+check "target: maintenance with the release still live goes to the recorded version (#149)" mk 'state_set maintenance 3.0; state_set installed 2.0; state_set previous 1.0' 'rollback_target 3.0; [[ "$VERSION $OLD_VERSION" == "3.0 2.0" ]]'
+check "target: maintenance with no recorded version dies, even with a live one" mk 'state_set maintenance 3.0' '[[ "$(rollback_target 3.0)" == "a: no installed version recorded" ]]'
+check "target: otherwise previous" mk 'state_set previous 1.0' 'rollback_target 2.0; [[ "$VERSION $OLD_VERSION" == "2.0 1.0" ]]'
+check "target: nothing recorded dies" mk ':' '[[ "$(rollback_target 2.0)" == "a: no previous version recorded" ]]'
+check "rollback to previous: the version left is skipped, failure marks cleared" mk "$all; state_clear incomplete maintenance skip; state_set installed 2.0; state_set previous 1.0" 'rollback_target 2.0; outcome_rollback >/dev/null; [[ "$(state_get installed) $(state_get previous) $(left) $(state_get skip)" == "1.0 2.0 skip 2.0" ]]'
+check "rollback to previous, NO_SKIP=1: nothing skipped" mk 'state_set installed 2.0; state_set previous 1.0; NO_SKIP=1' 'rollback_target 2.0; outcome_rollback >/dev/null; [[ "$(state_get installed) $(state_get previous) [$(left)]" == "1.0 2.0 []" ]]'
+check "rollback from maintenance: the release is skipped, maintenance cleared, previous kept (#147)" mk 'state_set maintenance 3.0; state_set installed 2.0; state_set previous 1.0' 'rollback_target 2.0; outcome_rollback >/dev/null; [[ "$(state_get installed) $(state_get previous) $(left) $(state_get skip)" == "2.0 1.0 skip 3.0" ]]'
+check "a second rollback after leaving maintenance goes to previous, not the failed release (#147)" mk 'state_set maintenance 3.0; state_set installed 2.0; state_set previous 1.0' 'rollback_target 2.0; outcome_rollback >/dev/null; rollback_target 2.0; [[ "$VERSION $OLD_VERSION" == "2.0 1.0" ]]'
+check "rollback from maintenance, NO_SKIP=1: nothing skipped" mk 'state_set maintenance 3.0; state_set installed 2.0; NO_SKIP=1' 'rollback_target 2.0; outcome_rollback >/dev/null; [[ "$(state_get installed) [$(left)]" == "2.0 []" ]]'
+check "rollback finishing an incomplete one: no skip, unblocked" mk 'state_set incomplete 1.0; state_set installed 1.0; state_set previous 0.9' 'rollback_target 1.0; outcome_rollback >/dev/null; [[ "$(state_get installed) $(state_get previous) [$(left)]" == "1.0 0.9 []" && "$(state_get last-result)" == "finished rollback to 1.0" ]]'
+check "retry of an interrupted rollback from maintenance skips the release, previous kept (#150)" mk 'state_set incomplete 2.0; state_set maintenance 3.0; state_set installed 2.0; state_set previous 1.0' 'rollback_target 2.0; outcome_rollback >/dev/null; [[ "$(state_get installed) $(state_get previous) $(left) $(state_get skip)" == "2.0 1.0 skip 3.0" ]]'
+check "  with NO_SKIP=1: nothing skipped" mk 'state_set incomplete 2.0; state_set maintenance 3.0; state_set installed 2.0; NO_SKIP=1' 'rollback_target 2.0; outcome_rollback >/dev/null; [[ "$(state_get installed) [$(left)]" == "2.0 []" ]]'
+# A newer release (3.1) tried under maintenance for 3.0, then rolled back.
+newer='state_set maintenance 3.0; state_set installed 2.0; VERSION=3.1 OLD_VERSION=2.0'
+back='REVERT_CASE=clean REVERT_PROBLEMS=; rollback_target 2.0; outcome_rollback >/dev/null; [[ "$(state_get installed) $(state_get skip)" == "2.0 3.1" ]]'
+check "rollback after a newer release's incomplete revert skips that release (#163)" mk "$newer; REVERT_CASE=incomplete REVERT_PROBLEMS=partly" "outcome_update_reverted why; $back"
+check "  after a revert that switched nothing, too (#163)" mk "$newer; REVERT_CASE=unswitched REVERT_PROBLEMS=failed" "outcome_update_reverted why; $back"
+check "  without maintenance, neither sets it (#163)" mk 'VERSION=3.1 OLD_VERSION=2.0; REVERT_PROBLEMS=x' 'for REVERT_CASE in incomplete unswitched; do outcome_update_reverted why; ! state_has maintenance || exit 1; done'
+# The maintenance questions, state by state. Columns: the maintenance mark,
+# installed, ON_SECURITY_FAILURE, whether the version asked about is a security
+# release (- is unset); then what each answers: maint_active and maint_recorded
+# print or "no", the rest are y/n for version 3.0. 3.1 is never "the release".
+while read -ra row; do
+    mark="${row[0]}" installed="${row[1]}" onfail="${row[2]}" security="${row[3]}" want="${row[*]:4}"
+    set='release_is_security() { [[ $security == y ]]; }'
+    set+="; security=$security ON_SECURITY_FAILURE=$onfail"
+    [[ "$mark" == - ]] || set+="; state_set maintenance $mark"
+    [[ "$installed" == - ]] || set+="; state_set installed $installed"
+    check "maint: mark=$mark installed=$installed $onfail security=$security -> $want" mk "$set" \
+        'p() { local o; if o="$("$@")"; then echo "${o:-y}"; else echo "${o:-no}"; fi; }
+         got="$(echo $(p maint_active) $(p maint_recorded) $(p maint_is_retry 3.0) $(p maint_wants_page 3.0) $(p maint_keeps_previous 3.0) $(p maint_blocks_ok))"
+         [[ "$got" == "'"$want"'" ]] || { echo "got $got"; exit 1; }
+         ! maint_is_retry 3.1 && ! maint_keeps_previous 3.1'
+done <<'TABLE'
+-   2.0 maintenance n no  no  no no no no
+-   2.0 maintenance y no  no  no y  no no
+-   2.0 rollback    y no  no  no no no no
+3.0 2.0 maintenance n 3.0 2.0 y  y  y  y
+3.0 2.0 rollback    y 3.0 2.0 y  no y  y
+3.0 -   maintenance n 3.0 no  y  y  y  y
+TABLE
+}
+rm -rf "$T/mk"
 
 section "release sources: the asset must exist"
 reset_logs; web_install_old; web_recipe minor api-digest
@@ -1274,6 +1424,15 @@ check "mail is sent without a hostname command" grep -q 'updated 1.2.3 -> 1.3.0'
 reset_logs; web_install_old
 out="$(RELROTATE_SENDMAIL=/nonexistent/sendmail "$RR" update web 2>&1 >/dev/null || true)"
 check "MAIL_TO set but no sendmail is a warning" grep -q 'level=warning.*no sendmail' <<<"$out"
+# An empty or unset MAIL_TO is the local root account, none turns mail off (#213).
+for c in 'MAIL_TO=""' '# MAIL_TO unset'; do
+    reset_logs; web_install_old; echo "$c" > "$T/etc/relrotate.conf"; "$RR" update web >/dev/null 2>&1 || true
+    check "$c: the mail goes to root (#213)" grep -qx 'To: root' "$T/log/mail"
+done
+reset_logs; web_install_old; echo 'MAIL_TO=none' > "$T/etc/relrotate.conf"
+rc=0; "$RR" update web >/dev/null 2>&1 || rc=$?
+check "MAIL_TO=none, policy each: the update succeeds, no mail (#213)" bash -c "[[ $rc == 0 && ! -e '$T/log/mail' ]]"
+echo 'MAIL_TO=root@example.net' > "$T/etc/relrotate.conf"
 
 section "update-all"
 rm -rf "$T/etc2" "$T/state/a1" "$T/state/a2"; mkdir -p "$T/etc2/apps.d"
@@ -1387,7 +1546,7 @@ check "a long ntfy body is cut below its 4096 bytes" \
 
 section "notify adapters and policy"
 # Each adapter builds its payload; the secret never leaves via the arguments.
-nt() { bash -c ". '$here/../lib/common.sh'; . '$here/../lib/source.sh'; . '$here/../lib/notify.sh'; CURL='$T/bin/curl'; APP=a
+nt() { bash -c ". '$here/../lib/common.sh'; . '$here/../lib/source.sh'; . '$here/../lib/notify.sh'; . '$here/../lib/spool.sh'; CURL='$T/bin/curl'; APP=a
     host_name() { echo h; }; x() { local s; printf -v s '%*s' \$1; printf '%s' \"\${s// /x}\"; }; $1" 2>&1; }
 printf 'https://d.example/SECRETD\n' > "$T/etc/n-d"; printf 'TOKT\n42\n' > "$T/etc/n-t"
 printf 'https://n.example/SECRETN\n' > "$T/etc/n-n"; printf 'http://10.0.0.1/SECRETW\n' > "$T/etc/n-w"
@@ -1437,15 +1596,24 @@ nt "timeout() { echo \"\$1\" >> '$T/log/timeout'; shift; \"\$@\"; }; MAIL_TO=a@b
 check "a chat send and a mail send each get 20 s" test "$(tr '\n' ' ' < "$T/log/timeout")" = "20 20 "
 check "curl's own limits stay inside it" bash -c "grep -q -- '--connect-timeout 10 --max-time 18' '$T/log/curl'"
 # The policy is decided in one place: notify and update-all both ask it.
-pol() { nt "NOTIFY_POLICY=$1; deliver() { echo \"deliver:\$2\"; }; outbox_add() { echo \"queue:\$2\"; }; notify s1 b info; notify s2 b alert" 2>/dev/null | grep -E '^(deliver|queue)' | tr '\n' ' '; }
+pol() { nt "NOTIFY_POLICY=$1; deliver() { echo \"deliver:\$2\"; }; spool_append() { echo \"queue:\$2\"; }; notify s1 b info; notify s2 b alert" 2>/dev/null | grep -E '^(deliver|queue)' | tr '\n' ' '; }
 check "policy each: both sent" test "$(pol each)" = "deliver:b deliver:b "
 check "policy failures: info queued, alert sent" test "$(pol failures)" = "queue:s1 deliver:b "
 check "policy digest: both queued" test "$(pol digest)" = "queue:s1 queue:s2 "
 check "update-all runs a digest unless policy is each" test "$(nt "NOTIFY_POLICY=each; notify_digest_wanted && echo y; NOTIFY_POLICY=failures; notify_digest_wanted && echo y")" = y
+# A queue that cannot be written: full filesystem (the open works, the write fails), or no line to write.
+unq() { nt "NOTIFY_POLICY=digest; deliver() { echo \"deliver:\$2\"; }; $1; notify s b alert"; }
+out="$(unq 'spool_file() { echo /dev/full; }')"
+check "digest, the queue write fails: sent at once, and logged" bash -c "grep -qx deliver:b <<<\"\$1\" && grep -q 'level=warning.*could not queue' <<<\"\$1\"" _ "$out"
+check "digest, the queue line cannot be built: sent at once" grep -qx deliver:b <<<"$(unq 'jq() { return 1; }')"
 echo 'MAIL_TO=root@example.net' > "$T/etc/relrotate.conf"
 
 section "NOTIFY_POLICY and the summary"
-rm -f "$T/state/.outbox" "$T/state/.outbox.sending"
+# The batch: "COUNT DEST" progress lines, "--", the event lines (lib/spool.sh).
+# batch_seed [PROGRESS...]: write one, the events from stdin.
+batch_seed() { { (( ! $# )) || printf '%s\n' "$@"; echo --; cat; } > "$T/state/.outbox.batch"; }
+batch_events() { sed '0,/^--$/d' "$T/state/.outbox.batch"; }
+rm -f "$T/state/.outbox" "$T/state/.outbox.batch"
 printf 'MAIL_TO=root@example.net\nNOTIFY_POLICY=failures\n' > "$T/etc/relrotate.conf"
 reset_logs; web_install_old; web_recipe minor api-digest
 check "failures: update succeeds" "$RR" update web
@@ -1462,7 +1630,7 @@ check "  as one mail" test "$(grep -c '^Subject:' "$T/log/mail")" = 1
 check "  listing the update" grep -q 'web: updated 1.2.3 -> 1.3.0' "$T/log/mail"
 # updated + "2.0.0 available" twice (the failed run's fresh state saw it again)
 check "  the subject counts the events" grep -qE '^Subject: \[relrotate\] [^ ]+: 3 events$' "$T/log/mail"
-check "  the queue is empty afterwards" bash -c "test ! -s '$T/state/.outbox' && test ! -e '$T/state/.outbox.sending'"
+check "  the queue is empty afterwards" bash -c "test ! -s '$T/state/.outbox' && test ! -e '$T/state/.outbox.batch'"
 reset_logs
 check "an empty queue sends nothing" bash -c "'$RR' digest 2>/dev/null && test ! -e '$T/log/mail'"
 printf 'MAIL_TO=root@example.net\nNOTIFY_POLICY=digest\n' > "$T/etc/relrotate.conf"
@@ -1472,15 +1640,19 @@ echo 'pre_update() { false; }' >> "$T/etc/apps.d/web.conf"
 check "digest: a failure waits for the summary too" bash -c "test ! -e '$T/log/mail' && grep -q 'failed before install' '$T/state/.outbox'"
 printf '#!/usr/bin/env bash\ncat >/dev/null; exit 1\n' > "$T/sendmail-fail"; chmod +x "$T/sendmail-fail"
 check "a summary that cannot be sent fails and is kept" \
-    bash -c "RELROTATE_SENDMAIL='$T/sendmail-fail' '$RR' digest 2>/dev/null; test \$? = 1 && test -s '$T/state/.outbox.sending'"
+    bash -c "RELROTATE_SENDMAIL='$T/sendmail-fail' '$RR' digest 2>/dev/null; test \$? = 1 && test -s '$T/state/.outbox.batch'"
 check "  and goes out with the next digest" \
-    bash -c "'$RR' digest 2>/dev/null && grep -q 'failed before install' '$T/log/mail' && test ! -e '$T/state/.outbox.sending'"
+    bash -c "'$RR' digest 2>/dev/null && grep -q 'failed before install' '$T/log/mail' && test ! -e '$T/state/.outbox.batch'"
 check "  alerts are counted in the subject" grep -qE '^Subject: .*, 1 need attention$' "$T/log/mail"
 check "  an alert carries its full text" grep -q '^    relrotate could not update web' "$T/log/mail"
 printf '{"t":"x","app":"web","level":"info","subject":"good line","body":""}\n{"t":"torn\n' > "$T/state/.outbox"
 reset_logs; rc=0; out="$("$RR" digest 2>&1)" || rc=$?
 check "an unreadable queue line is dropped, the rest is sent" bash -c "test $rc = 0 && grep -q 'web: good line' '$T/log/mail'"
 check "  with a warning" grep -q 'dropped unreadable summary lines.*lines=1' <<<"$out"
+printf '{"t":"x","app":"web","level":"info","subject":"before half","body":""}\n{"t":"torn' > "$T/state/.outbox"
+reset_logs; rc=0; out="$("$RR" digest 2>&1)" || rc=$?
+check "a queue ending in a half line with no newline: the rest is sent" bash -c "test $rc = 0 && grep -q 'web: before half' '$T/log/mail'"
+check "  and the half line is reported as dropped" grep -q 'dropped unreadable summary lines.*lines=1' <<<"$out"
 printf 'https://discord.example/api/webhooks/1/DSECRET\n' > "$T/etc/discord.url"
 printf 'MAIL_TO=root@example.net\nNOTIFY_POLICY=digest\nNOTIFY=(discord:%s)\n' "$T/etc/discord.url" > "$T/etc/relrotate.conf"
 printf '{"t":"x","app":"web","level":"info","subject":"partial","body":""}\n' > "$T/state/.outbox"
@@ -1489,7 +1661,7 @@ check "mail sent but discord down: the digest fails" test "$(rc_of "$RR" digest)
 rm -f "$T/fail-notify"
 check "  the retry reaches discord" bash -c "'$RR' digest 2>/dev/null && test \$(grep -c '\"content\":.*partial' '$T/log/bodies') = 2"
 check "  and does not mail again" test "$(grep -c '^Subject:' "$T/log/mail")" = 1
-check "  then the batch is gone" bash -c "test ! -e '$T/state/.outbox.sending' && test ! -e '$T/state/.outbox.sending.sent'"
+check "  then the batch is gone" test ! -e "$T/state/.outbox.batch"
 printf '{"t":"x","app":"web","level":"info","subject":"fd","body":""}\n' > "$T/state/.outbox"
 printf 'MAIL_TO=root@example.net\nNOTIFY_POLICY=digest\n' > "$T/etc/relrotate.conf"
 cat > "$T/sendmail-fd7" <<STUB
@@ -1503,10 +1675,10 @@ check "sendmail does not inherit the digest lock fd" test "$(cat "$T/fd7-mail" 2
 rm -f "$T/sendmail-fd7" "$T/fd7-mail"
 # A destination that always fails must not hold up the others, nor lose its own events.
 printf 'https://ntfy.example/NSECRET\n' > "$T/etc/ntfy.url"
-printf 'NOTIFY_POLICY=digest\nNOTIFY=(discord:%s ntfy:%s)\n' "$T/etc/discord.url" "$T/etc/ntfy.url" > "$T/etc/relrotate.conf"
+printf 'MAIL_TO=none\nNOTIFY_POLICY=digest\nNOTIFY=(discord:%s ntfy:%s)\n' "$T/etc/discord.url" "$T/etc/ntfy.url" > "$T/etc/relrotate.conf"
 ev_line() { printf '{"t":"x","app":"web","level":"info","subject":"%s","body":""}\n' "$1"; }
 sent_to() { grep -F "$1" "$T/log/sent" 2>/dev/null | grep -oE 'web: [a-z]+[0-9]+' | grep -oE '[a-z]+[0-9]+$' | tr '\n' ' ' || true; }
-rm -f "$T/state/.outbox" "$T/state/.outbox.sending" "$T/state/.outbox.sending.sent"
+rm -f "$T/state/.outbox" "$T/state/.outbox.batch"
 reset_logs; printf NSECRET > "$T/fail-notify-url"
 { ev_line ev1; ev_line ev2; } > "$T/state/.outbox"
 check "dead destination: the digest fails" test "$(rc_of "$RR" digest)" = 1
@@ -1518,7 +1690,7 @@ rm -f "$T/fail-notify-url"
 check "  the destination back up: the digest succeeds" test "$(rc_of "$RR" digest)" = 0
 check "  it got everything it missed, once, in order" test "$(sent_to NSECRET)" = "ev1 ev2 ev3 "
 check "  the working one got nothing twice" test "$(sent_to DSECRET)" = "ev1 ev2 ev3 "
-check "  all batch files are gone" bash -c "test ! -e '$T/state/.outbox.sending' && test ! -e '$T/state/.outbox.sending.sent'"
+check "  all batch files are gone" test -z "$(compgen -G "$T/state/.outbox.batch*" || true)"
 reset_logs
 { echo '{}'; echo '{"a":1}'; echo '{"t":"x","app":"web","level":"alert","body":"b"}'; ev_line ev4; } > "$T/state/.outbox"
 rc=0; out="$("$RR" digest 2>&1)" || rc=$?
@@ -1526,22 +1698,23 @@ check "lines that are JSON but no event are dropped like torn ones" bash -c "tes
 reset_logs; printf NSECRET > "$T/fail-notify-url"
 for i in {1..1005}; do ev_line "c$i"; done > "$T/state/.outbox"
 rc=0; out="$("$RR" digest 2>&1)" || rc=$?
-check "the cap keeps the newest 1000 events of a failing destination" bash -c "test \$(wc -l < '$T/state/.outbox.sending') = 1000 && head -n1 '$T/state/.outbox.sending' | grep -q '\"c6\"' && tail -n1 '$T/state/.outbox.sending' | grep -q '\"c1005\"'"
+check "the cap keeps the newest 1000 events of a failing destination" test "$(batch_events | wc -l):$(batch_events | sed -n '1p;$p' | jq -r .subject | tr '\n' ' ')" = "1000:c6 c1005 "
 check "  and warns that it dropped the oldest" grep -q 'level=warning.*dropped.*events.*dropped=5' <<<"$out"
 { ev_line c1006; } > "$T/state/.outbox"; rm -f "$T/log/sent"; "$RR" digest >/dev/null 2>&1 || true
 check "  the destination that works still gets the new event only" test "$(sent_to DSECRET)" = "c1006 "
-rm -f "$T/fail-notify-url" "$T/state/.outbox" "$T/state/.outbox.sending" "$T/state/.outbox.sending.sent"
+rm -f "$T/fail-notify-url" "$T/state/.outbox" "$T/state/.outbox.batch"
 # A .sent left behind without its batch (killed between the two removals) must not swallow new events.
 reset_logs
 printf '5 discord:%s\n5 ntfy:%s\n' "$T/etc/discord.url" "$T/etc/ntfy.url" > "$T/state/.outbox.sending.sent"
 { ev_line ev1; ev_line ev2; } > "$T/state/.outbox"
 check "a stale .sent without a batch: the digest still succeeds" test "$(rc_of "$RR" digest)" = 0
 check "  and both destinations got both new events" test "$(sent_to DSECRET)" = "ev1 ev2 " -a "$(sent_to NSECRET)" = "ev1 ev2 "
+check "  and the leftover is removed" test ! -e "$T/state/.outbox.sending.sent"
 reset_logs
-{ ev_line ev3; } > "$T/state/.outbox.sending"; printf '9 discord:%s\n' "$T/etc/discord.url" > "$T/state/.outbox.sending.sent"
+ev_line ev3 | batch_seed "9 discord:$T/etc/discord.url"
 rc=0; out="$("$RR" digest 2>&1)" || rc=$?
 check "a count beyond the batch is stale: sent from the start (a duplicate beats a loss), with a warning" bash -c "test $rc = 0 && grep -q 'level=warning.*stale' <<<\"\$1\" && test \"\$(grep -F DSECRET '$T/log/sent' | grep -c ev3)\" = 1" _ "$out"
-rm -f "$T/state/.outbox" "$T/state/.outbox.sending" "$T/state/.outbox.sending.sent"
+rm -f "$T/state/.outbox" "$T/state/.outbox.batch"
 rm -rf "$T/etc2" "$T/state/a1" "$T/state/a2" "$T/state/.outbox"; mkdir -p "$T/etc2/apps.d"
 printf 'MAIL_TO=root@example.net\nNOTIFY_POLICY=digest\n' > "$T/etc2/relrotate.conf"
 reset_logs; web_install_old; web_recipe minor api-digest
@@ -1549,11 +1722,294 @@ cp "$T/etc/apps.d/web.conf" "$T/etc2/apps.d/a1.conf"; cp "$T/etc/apps.d/web.conf
 RELROTATE_CONF_DIR="$T/etc2" "$RR" update-all >/dev/null 2>&1 || true
 check "update-all with a summary policy: one mail" test "$(grep -c '^Subject:' "$T/log/mail")" = 1
 check "  naming both apps" bash -c "grep -q ' a1: ' '$T/log/mail' && grep -q ' a2: ' '$T/log/mail'"
+# A healthy app and a summary that cannot be sent: update-all fails (#200).
+rm -rf "$T/etc2/apps.d/a2.conf" "$T/state/a1"
+reset_logs; web_install_old; web_recipe minor api-digest
+rc=0; RELROTATE_CONF_DIR="$T/etc2" RELROTATE_SENDMAIL="$T/sendmail-fail" "$RR" update-all >/dev/null 2>&1 || rc=$?
+check "update-all, the app updates, the summary cannot be sent: exit 1, the batch is kept (#200)" bash -c "[[ $rc == 1 && \$(readlink '$T/www/demo') == '$T/www/demo-releases/1.3.0' ]] && grep -q 'updated 1.2.3 -> 1.3.0' '$T/state/.outbox.batch'"
+check "  the next run sends it and exits 0" bash -c "RELROTATE_CONF_DIR='$T/etc2' '$RR' update-all >/dev/null 2>&1 && grep -q 'a1: updated 1.2.3 -> 1.3.0' '$T/log/mail' && test ! -e '$T/state/.outbox.batch'"
+printf '{"t":"x","app":"web","level":"info","subject":"held","body":""}\n' > "$T/state/.outbox"; mkdir "$T/state/.outbox.batch.tmp"
+check "  queued events that are held back: exit 1" test "$(RELROTATE_CONF_DIR="$T/etc2" rc_of "$RR" update-all)" = 1
+rm -r "$T/state/.outbox.batch.tmp"; rm -f "$T/state/.outbox"
 rm -rf "$T/etc2" "$T/state/a1" "$T/state/a2"
+# A directory in the queue's place: unwritable even for root.
+printf 'MAIL_TO=root@example.net\nNOTIFY_POLICY=digest\nNOTIFY=(discord:%s)\n' "$T/etc/discord.url" > "$T/etc/relrotate.conf"
+rm -f "$T/state/.outbox"; mkdir "$T/state/.outbox"
+reset_logs; web_install_old; web_recipe minor api-digest
+echo 'pre_update() { false; }' >> "$T/etc/apps.d/web.conf"
+out="$("$RR" update web 2>&1)" || true
+check "digest, unwritable queue: the alert is mailed at once" grep -q 'failed before install' "$T/log/mail"
+check "  and reaches the chat destination" grep -q 'failed before install' "$T/log/sent"
+check "  the queueing failure is logged" grep -q 'level=warning.*could not queue the notification' <<<"$out"
+# The summary cannot open that queue either (#196).
+reset_logs; rc=0; out="$("$RR" digest 2>&1)" || rc=$?
+check "digest, queue unopenable: exit 1, the err line names the file, not 'empty' (#196)" bash -c "[[ $rc == 1 ]] && grep -q 'level=err.*cannot open the queue file $T/state/.outbox ' <<<\"\$1\" && ! grep -q digest-empty <<<\"\$1\"" _ "$out"
+check "  one alert is mailed at once, and reaches the chat destination" bash -c "test \$(grep -c '^Subject:.*cannot open the summary queue file' '$T/log/mail') = 1 && grep -q 'cannot open the summary queue file' '$T/log/sent'"
+# A healthy app, so that only the summary step can fail update-all.
+rm -rf "$T/etc2" "$T/state/a1"; mkdir -p "$T/etc2/apps.d"; cp "$T/etc/relrotate.conf" "$T/etc2/"
+reset_logs; web_install_old; web_recipe minor api-digest; cp "$T/etc/apps.d/web.conf" "$T/etc2/apps.d/a1.conf"
+rc=0; out="$(RELROTATE_CONF_DIR="$T/etc2" "$RR" update-all 2>&1)" || rc=$?
+check "update-all, queue unopenable, the app updates: the summary step fails it (#196)" bash -c "[[ $rc == 1 && \$(readlink '$T/www/demo') == '$T/www/demo-releases/1.3.0' ]] && grep -q 'level=err.*cannot open the queue file' <<<\"\$1\" && ! grep -q digest-empty <<<\"\$1\" && grep -q '^Subject:.*cannot open the summary queue file' '$T/log/mail'" _ "$out"
+reset_logs; ev_line waiting1 | batch_seed; touch "$T/fail-notify"
+rc=0; out="$(RELROTATE_CONF_DIR="$T/etc2" "$RR" update-all 2>&1)" || rc=$?
+check "  a batch that cannot be sent either: still exit 1, the batch is kept" bash -c "[[ $rc == 1 ]] && grep -q 'summary not sent everywhere' <<<\"\$1\" && grep -q waiting1 '$T/state/.outbox.batch'" _ "$out"
+reset_logs; ev_line waiting2 | batch_seed
+rc=0; out="$(RELROTATE_CONF_DIR="$T/etc2" "$RR" update-all 2>&1)" || rc=$?
+check "  a waiting batch is still delivered, and the run still fails" bash -c "[[ $rc == 1 ]] && grep -q 'web: waiting2' '$T/log/mail' && grep -q 'web: waiting2' '$T/log/sent' && test ! -e '$T/state/.outbox.batch' && grep -q 'event=digest-sent events=1' <<<\"\$1\"" _ "$out"
+rm -rf "$T/etc2" "$T/state/a1" "$T/state/.outbox"
+# A half line left by a failed append must not take the next event with it.
+printf 'MAIL_TO=root@example.net\nNOTIFY_POLICY=digest\n' > "$T/etc/relrotate.conf"
+printf '{"t":"x","app":"web","lev' > "$T/state/.outbox"
+reset_logs; nt "STATE_ROOT='$T/state'; spool_append alert later-alert body" >/dev/null
+check "an event queued after a half line is delivered" bash -c "'$RR' digest >/dev/null 2>&1 && grep -q 'later-alert' '$T/log/mail'"
+# The queue cannot be copied into the batch. errexit off, as under update-all's "cmd_digest || rc=1".
+flush() { nt "STATE_ROOT='$T/state' MAIL_TO=root@example.net SENDMAIL='$T/bin/sendmail' NOTIFY=(); digest_flush || echo rc=\$?"; }
+reset_logs; ev_line kept1 > "$T/state/.outbox"; mkdir "$T/state/.outbox.batch.tmp"
+out="$(flush)"
+check "the batch cannot be written: the queue keeps its events" grep -q '"kept1"' "$T/state/.outbox"
+check "  the flush fails and says why, not 'empty'" bash -c "grep -qx rc=1 <<<\"\$1\" && grep -q 'level=warning.*could not copy the queued events' <<<\"\$1\" && ! grep -q digest-empty <<<\"\$1\"" _ "$out"
+rm -rf "$T/state/.outbox.batch.tmp"
+check "  they go out with the next flush" bash -c "'$RR' digest >/dev/null 2>&1 && grep -q 'web: kept1' '$T/log/mail'"
+reset_logs; ev_line old1 | batch_seed; ev_line kept2 > "$T/state/.outbox"; mkdir "$T/state/.outbox.batch.tmp"
+out="$(flush)"
+check "an older batch still goes out when the copy fails, without the queued event" bash -c "grep -q 'web: old1' '$T/log/mail' && ! grep -q kept2 '$T/log/mail'"
+check "  the flush fails and the queue keeps its events" bash -c "grep -qx rc=1 <<<\"\$1\" && grep -q '\"kept2\"' '$T/state/.outbox'" _ "$out"
+rm -rf "$T/state/.outbox.batch.tmp"; reset_logs
+check "  the next flush sends only what was held back" bash -c "'$RR' digest >/dev/null 2>&1 && grep -q 'web: kept2' '$T/log/mail' && ! grep -q old1 '$T/log/mail'"
+# A batch with lines jq cannot read, as an older version could leave it.
+reset_logs; { ev_line good1; printf '{"t":"torn\n'; ev_line good2; } | batch_seed; : > "$T/state/.outbox"
+out="$(flush)"
+check "a torn batch line: the other events are delivered" bash -c "grep -q 'web: good1' '$T/log/mail' && grep -q 'web: good2' '$T/log/mail' && grep -qE '^Subject: .*: 2 events$' '$T/log/mail' && test ! -e '$T/state/.outbox.batch'"
+check "  and the torn line is reported as dropped" grep -q 'level=warning.*dropped unreadable summary lines.*lines=1' <<<"$out"
+reset_logs; printf '{}\n{"t":"torn' | batch_seed
+out="$(flush)"
+check "a batch of only garbage: no message is sent, the batch is kept" bash -c "test ! -e '$T/log/mail' && test \"\$(wc -c < '$T/state/.outbox.batch')\" = 16"
+check "  the flush fails and says why, not 'sent' or 'empty'" bash -c "grep -qx rc=1 <<<\"\$1\" && grep -q 'level=warning.*no readable summary' <<<\"\$1\" && ! grep -qE 'event=digest-(sent|empty)' <<<\"\$1\"" _ "$out"
+reset_logs; printf '{"t":"torn' | batch_seed; ev_line after1 > "$T/state/.outbox"; out="$(flush)"
+check "an event copied after a half batch line does not join it, and is delivered" bash -c "grep -q 'web: after1' '$T/log/mail' && test ! -e '$T/state/.outbox.batch'"
+reset_logs; ev_line render1 | batch_seed
+out="$(nt "STATE_ROOT='$T/state' MAIL_TO=root@example.net SENDMAIL='$T/bin/sendmail' NOTIFY=(); jq() { [[ \$1 != -rs ]] && command jq \"\$@\"; }; digest_flush || echo rc=\$?")"
+check "a summary that cannot be rendered is not sent, the batch is kept" bash -c "grep -qx rc=1 <<<\"\$1\" && test ! -e '$T/log/mail' && grep -q '\"render1\"' '$T/state/.outbox.batch'" _ "$out"
+rm -f "$T/state/.outbox.batch"
+# Nothing to send, and the empty batch cannot be removed.
+reset_logs; rm -f "$T/state/.outbox"; : > "$T/state/.outbox.batch"
+out="$(nt "STATE_ROOT='$T/state' NOTIFY=(); rm() { local a; for a; do [[ \$a != '$T/state/.outbox.batch' ]] || return 1; done; command rm \"\$@\"; }; digest_flush || echo rc=\$?")"
+check "an empty batch that cannot be removed: rc 1, a warning names it, not 'empty' (#212)" bash -c "grep -qx rc=1 <<<\"\$1\" && grep -q 'level=warning.*could not remove $T/state/.outbox.batch\"' <<<\"\$1\" && ! grep -q digest-empty <<<\"\$1\"" _ "$out"
+rm -f "$T/state/.outbox.batch"
+# A waiting batch that cannot be read is not an empty one (#198). Mode 000 does not
+# stop root: the batch is a link to /proc/self/mem, whose read fails for everyone.
+reset_logs; rm -f "$T/state/.outbox"
+ln -s /proc/self/mem "$T/state/.outbox.batch"
+rc=0; out="$("$RR" digest 2>&1)" || rc=$?
+check "an unreadable batch, empty queue: it is kept, with the progress in it (#198)" test -L "$T/state/.outbox.batch"
+check "  exit 1, the err line names it, not 'empty' or 'sent'" bash -c "[[ $rc == 1 ]] && grep -q 'level=err.*cannot read the waiting batch $T/state/.outbox.batch ' <<<\"\$1\" && ! grep -qE 'event=digest-(sent|empty)' <<<\"\$1\"" _ "$out"
+check "  one alert is mailed at once" test "$(grep -c '^Subject:.*cannot read the waiting summary batch' "$T/log/mail")" = 1
+reset_logs; ev_line queued1 > "$T/state/.outbox"
+check "  with queued events: exit 1" test "$(rc_of "$RR" digest)" = 1
+check "  and they stay queued, the batch untouched" bash -c "grep -q queued1 '$T/state/.outbox' && test -L '$T/state/.outbox.batch'"
+# Readable again: the first line was already sent to mail, the second was not.
+reset_logs; rm -f "$T/state/.outbox.batch"; { ev_line had1; ev_line missed1; } | batch_seed "1 mail"
+check "  readable again: the digest succeeds" test "$(rc_of "$RR" digest)" = 0
+check "  its unsent events and the queued one are delivered, the sent one not again" bash -c "grep -q 'web: missed1' '$T/log/mail' && grep -q 'web: queued1' '$T/log/mail' && ! grep -q 'web: had1' '$T/log/mail' && test ! -e '$T/state/.outbox.batch'"
+rm -f "$T/state/.outbox"
+# A sent batch or an old .sent that cannot be removed, and a queue that cannot be emptied (#203).
+# rm refuses one path (a stub; works for root too). For the queue, a directory takes
+# its place right after it was read. sendmail-block puts one at $BLOCK during the send.
+rm_refuses() {
+    cat > "$T/bin/rm" <<STUB
+#!/usr/bin/env bash
+for a; do [[ "\$a" != "$T/state/$1" ]] || { echo "rm: cannot remove '\$a'" >&2; exit 1; }; done
+exec "$T/sysbin/rm" "\$@"
+STUB
+    chmod +x "$T/bin/rm"
+}
+cat > "$T/sendmail-block" <<STUB
+#!/usr/bin/env bash
+"$T/bin/sendmail" || exit
+f="$T/state/\${BLOCK:-}"
+[[ -n "\${BLOCK:-}" && ! -d "\$f" ]] || exit 0
+[[ ! -e "\$f" ]] || mv "\$f" "\$f.aside"
+mkdir "\$f"
+STUB
+chmod +x "$T/sendmail-block"
+block_queue() {
+    cat > "$T/bin/jq" <<STUB
+#!/usr/bin/env bash
+"$T/sysbin/jq" "\$@" || exit
+if [[ "\$1" == -cR && -f "$T/state/.outbox" ]]; then rm "$T/bin/jq"; mv "$T/state/.outbox" "$T/state/.outbox.aside"; mkdir "$T/state/.outbox"; fi
+STUB
+    chmod +x "$T/bin/jq"
+}
+unblock() { rm -r "${T:?}/state/$1"; [[ ! -e "$T/state/$1.aside" ]] || mv "$T/state/$1.aside" "$T/state/$1"; }
+run203() { rc=0; out="$(RELROTATE_CONF_DIR="$T/etc2" RELROTATE_SENDMAIL="$T/sendmail-block" "$RR" "$cmd" 2>&1)" || rc=$?; }
+fresh203() {   # one queued event, and for update-all a healthy app, so that only the summary step can fail it
+    reset_logs; rm -rf "$T/etc2" "$T/state/a1" "$T"/state/.outbox*; mkdir -p "$T/etc2/apps.d"
+    printf 'MAIL_TO=root@example.net\nNOTIFY_POLICY=digest\n' > "$T/etc2/relrotate.conf"
+    if [[ "$cmd" == update-all ]]; then web_install_old; web_recipe minor api-digest; cp "$T/etc/apps.d/web.conf" "$T/etc2/apps.d/a1.conf"; fi
+    ev_line first1 > "$T/state/.outbox"
+}
+mailed() { grep -c "web: $1\$" "$T/log/mail" 2>/dev/null || true; }
+for cmd in digest update-all; do
+    fresh203; rm_refuses .outbox.batch; run203
+    check "$cmd, the sent batch cannot be removed: exit 1, a warning names it (#203)" bash -c "[[ $rc == 1 && $(mailed first1) == 1 ]] && grep -q 'level=warning.*could not remove $T/state/.outbox.batch;' <<<\"\$1\"" _ "$out"
+    command rm "$T/bin/rm"; ev_line later1 >> "$T/state/.outbox"; : > "$T/log/mail"; run203
+    check "  the next run sends the new event, not the sent one again, and cleans up" test "$rc:$(mailed later1):$(mailed first1):$(compgen -G "$T/state/.outbox.batch*" || true)" = 0:1:0:
+    # The only .sent left is an old one, carried over (mail had first1).
+    fresh203; mv "$T/state/.outbox" "$T/state/.outbox.sending"; echo '1 mail' > "$T/state/.outbox.sending.sent"
+    rm_refuses .outbox.sending.sent; run203
+    check "$cmd, .sent cannot be removed: exit 1, a warning names it (#203)" bash -c "[[ $rc == 1 && ! -s '$T/log/mail' ]] && grep -q 'level=warning.*cannot remove the leftover send progress $T/state/.outbox.sending.sent;' <<<\"\$1\"" _ "$out"
+    ev_line later2 >> "$T/state/.outbox"; run203
+    check "  while it stays: exit 1, a warning names it, the new event stays queued" bash -c "[[ $rc == 1 && ! -s '$T/log/mail' ]] && grep -q 'level=warning.*cannot remove the leftover send progress $T/state/.outbox.sending.sent;' <<<\"\$1\" && grep -q later2 '$T/state/.outbox'" _ "$out"
+    command rm "$T/bin/rm"; run203
+    check "  the next run delivers it, not the old sent one" test "$rc:$(mailed later2):$(mailed first1)" = 0:1:0
+    fresh203; block_queue; run203
+    check "$cmd, the queue cannot be emptied: exit 1, a warning names it, not 'empty' (#203)" bash -c "[[ $rc == 1 ]] && grep -q 'level=warning.*could not empty the queue file $T/state/.outbox;' <<<\"\$1\" && ! grep -qE 'digest-empty|sent twice' <<<\"\$1\"" _ "$out"
+    check "  the events stay queued, and the batch has no copy" test "$(grep -c first1 "$T/state/.outbox.aside"):$(batch_events | wc -l)" = 1:0
+    unblock .outbox; ev_line later3 >> "$T/state/.outbox"; run203
+    check "  the next run delivers them, each once" test "$rc:$(mailed first1):$(mailed later3)" = 0:1:1
+    fresh203; ev_line older1 | batch_seed; block_queue; run203
+    check "$cmd, the queue cannot be emptied with a batch waiting: only the batch is sent, exit 1" test "$rc:$(mailed older1):$(mailed first1)" = 1:1:0
+    unblock .outbox; : > "$T/log/mail"; run203
+    check "  the next run delivers the queued event once, the batch not again" test "$rc:$(mailed first1):$(mailed older1)" = 0:1:0
+done
+rm -rf "$T/etc2" "$T/state/a1" "$T"/state/.outbox* "$T/bin/jq"
+# The send progress cannot be saved (#205): a directory where the batch's temporary
+# file goes, put there during the send (the copy from the queue needs that file too).
+unsaved="level=warning.*could not save the send progress $T/state/.outbox.batch;"
+printf 'MAIL_TO=root@example.net\nNOTIFY_POLICY=digest\n' > "$T/etc/relrotate.conf"
+reset_logs; ev_line saved1 > "$T/state/.outbox"
+rc=0; out="$(BLOCK=.outbox.batch.tmp RELROTATE_SENDMAIL="$T/sendmail-block" "$RR" digest 2>&1)" || rc=$?
+check "sent, the progress cannot be saved: exit 1, a warning names it (#205)" bash -c "[[ $rc == 1 ]] && grep -q '$unsaved' <<<\"\$1\" && grep -q 'web: saved1' '$T/log/mail'" _ "$out"
+rm -r "$T/state/.outbox.batch.tmp"; ev_line saved2 > "$T/state/.outbox"
+out="$(BLOCK=.outbox.batch.tmp nt "STATE_ROOT='$T/state' MAIL_TO=root@example.net SENDMAIL='$T/sendmail-block' NOTIFY=(); digest_flush || echo rc=\$?")"
+check "  with errexit off, as under update-all: the same" bash -c "grep -qx rc=1 <<<\"\$1\" && grep -q '$unsaved' <<<\"\$1\" && grep -q 'web: saved2' '$T/log/mail'" _ "$out"
+rm -r "$T/state/.outbox.batch.tmp"; rm -f "$T/sendmail-block"
+# A trim whose lowered counts cannot be saved. Both destinations had c1-c3 and fail now,
+# so the trim's save is the only one after the copy. curl_block CMD: run before each send.
+curl_block() {
+    cat > "$T/curl-block" <<STUB
+#!/usr/bin/env bash
+$1
+exec "$T/bin/curl" "\$@"
+STUB
+    chmod +x "$T/curl-block"
+}
+printf 'https://hook.example/ONE\n' > "$T/etc/one.url"; printf 'https://hook.example/TWO\n' > "$T/etc/two.url"
+printf 'MAIL_TO=none\nNOTIFY_POLICY=digest\nNOTIFY=(webhook:%s webhook:%s)\n' "$T/etc/one.url" "$T/etc/two.url" > "$T/etc/relrotate.conf"
+reset_logs; touch "$T/fail-notify"; rm -f "$T"/state/.outbox*
+for i in {1..3}; do ev_line "c$i"; done | batch_seed "3 webhook:$T/etc/one.url" "3 webhook:$T/etc/two.url"
+for i in {4..1005}; do ev_line "c$i"; done > "$T/state/.outbox"
+curl_block "mkdir -p '$T/state/.outbox.batch.tmp'"
+rc=0; out="$(RELROTATE_CURL="$T/curl-block" "$RR" digest 2>&1)" || rc=$?
+check "trim, the lowered counts cannot be saved: exit 1, a warning names the file (#205)" bash -c "[[ $rc == 1 ]] && grep -q '$unsaved' <<<\"\$1\"" _ "$out"
+check "  the batch is not trimmed, the counts are the old ones" test "$(batch_events | wc -l):$(grep -c '^3 webhook:' "$T/state/.outbox.batch")" = 1005:2
+rm -r "$T/state/.outbox.batch.tmp"; rm -f "$T/fail-notify"
+check "  the next digest succeeds" test "$(rc_of "$RR" digest)" = 0
+for u in ONE TWO; do
+    check "  $u got every event it lacked" test "$(sent_to "/$u")" = "$(printf 'c%s ' {4..1005})"
+done
+# A write that fails before the last destination, which has no count yet: the loop ends with success.
+reset_logs; printf TWO > "$T/fail-notify-url"; ev_line full1 > "$T/state/.outbox"
+curl_block "ln -sfn /dev/full '$T/state/.outbox.batch.tmp'"
+rc=0; out="$(RELROTATE_CURL="$T/curl-block" "$RR" digest 2>&1)" || rc=$?
+check "a full filesystem under the progress save is a failed save too (#205)" bash -c "[[ $rc == 1 && ! -L '$T/state/.outbox.batch' ]] && grep -q '$unsaved' <<<\"\$1\" && grep -q full1 '$T/state/.outbox.batch'" _ "$out"
+rm -f "$T/fail-notify-url" "$T/curl-block" "$T"/state/.outbox*
+# No destination at all: the summary keeps its events instead of calling them sent (#213).
+printf 'MAIL_TO=none\nNOTIFY_POLICY=digest\n' > "$T/etc/relrotate.conf"
+reset_logs; ev_line nodest1 > "$T/state/.outbox"
+rc=0; out="$("$RR" digest 2>&1)" || rc=$?
+check "digest with nowhere to send: exit 1, a warning, not 'sent' or 'empty' (#213)" bash -c "[[ $rc == 1 && ! -e '$T/log/mail' ]] && grep -q 'level=warning.*no notification destination (MAIL_TO=none, no NOTIFY); 1 events kept' <<<\"\$1\" && ! grep -qE 'event=digest-(sent|empty)|not sent everywhere' <<<\"\$1\"" _ "$out"
+check "  the batch is kept" grep -q nodest1 "$T/state/.outbox.batch"
+for i in {1..1004}; do ev_line "n$i"; done > "$T/state/.outbox"
+rc=0; out="$("$RR" digest 2>&1)" || rc=$?
+check "  the cap applies, and the warning counts what is kept" bash -c "[[ $rc == 1 && $(batch_events | wc -l) == 1000 ]] && grep -q 'NOTIFY); 1000 events kept' <<<\"\$1\" && grep -q 'no notification destination; dropped the oldest.*dropped=5' <<<\"\$1\"" _ "$out"
+# The root default without a sendmail is a failed delivery like any other.
+echo 'NOTIFY_POLICY=digest' > "$T/etc/relrotate.conf"
+rc=0; out="$(RELROTATE_SENDMAIL=/nonexistent/sendmail "$RR" digest 2>&1)" || rc=$?
+check "  mail to root by default, no sendmail: exit 1, the batch is kept" bash -c "[[ $rc == 1 && $(batch_events | wc -l) == 1000 ]] && grep -q 'level=warning.*no sendmail' <<<\"\$1\"" _ "$out"
+check "  with a destination again, the kept events go out" bash -c "'$RR' digest 2>/dev/null && grep -qx 'To: root' '$T/log/mail' && grep -q 'web: n1004' '$T/log/mail' && test ! -e '$T/state/.outbox.batch'"
+rm -f "$T"/state/.outbox*
 printf 'NOTIFY_POLICY=sometimes\n' > "$T/etc/relrotate.conf"
 check "an unknown NOTIFY_POLICY is a config error" test "$(rc_of "$RR" status)" = 2
 echo 'MAIL_TO=root@example.net' > "$T/etc/relrotate.conf"
-rm -f "$T/state/.outbox" "$T/state/.outbox.sending"
+rm -f "$T/state/.outbox" "$T/state/.outbox.batch"
+
+section "spool module"
+# sp SCRIPT: only common.sh and spool.sh, errexit off (as under update-all), in a state dir of its own.
+sp() { bash -c "set -uo pipefail; . '$here/../lib/common.sh'; . '$here/../lib/spool.sh'; STATE_ROOT='$T/sp'; APP=u; cd '$T/sp'; $1" 2>/dev/null; }
+sp_fresh() { rm -rf "$T/sp"; mkdir -p "$T/sp"; }
+sp_fresh
+# shellcheck disable=SC2016  # expands in the child shell
+check "append, claim: the queue moves into the batch" test "$(sp 'spool_append info s1 b1 && spool_append alert s2 b2 && spool_claim; echo "$?:$SPOOL_N:$(wc -c < .outbox):$(head -n1 .outbox.batch):$(spool_pending mail | jq -r .subject | tr "\n" " ")"')" = "0:2:0:--:s1 s2 "
+# shellcheck disable=SC2016
+check "ack: only that destination moves on, and the count is in the batch" test "$(sp 'spool_claim && spool_ack "discord:/a b" 1 && spool_claim; echo "$?:$SPOOL_N:$(spool_pending "discord:/a b" | jq -r .subject):$(spool_pending mail | wc -l):$(head -n1 .outbox.batch)"')" = "0:2:s2:2:1 discord:/a b"
+# shellcheck disable=SC2016
+check "claim again: new events join behind the counts" test "$(sp 'spool_append info s3 b && spool_claim; echo "$SPOOL_N:$(spool_pending "discord:/a b" | jq -r .subject | tr "\n" " ")"')" = "3:s2 s3 "
+# shellcheck disable=SC2016
+check "finish: kept, rc 1, while a destination lacks events" test "$(sp 'spool_claim && spool_ack mail 3 && { spool_finish mail "discord:/a b"; echo "$?:$(spool_events | wc -l)"; }')" = "1:3"
+# shellcheck disable=SC2016
+check "finish: removed once every current one has all, with nothing left over" test "$(sp 'spool_claim && spool_ack "discord:/a b" 3 && { spool_finish mail "discord:/a b"; echo "$?:$(compgen -G ".outbox*" | tr "\n" " ")"; }')" = "0:.outbox "
+sp_fresh
+# shellcheck disable=SC2016
+check "finish: a trim lowers the counts with the lines, in one write" test "$(sp 'DIGEST_KEEP=2; for i in 1 2 3 4; do spool_append info s$i b; done; spool_claim && spool_ack a 3 && spool_ack b 1 && { spool_finish a b; spool_claim; echo "$SPOOL_N:${SPOOL_GOT[a]}:${SPOOL_GOT[b]}:$(spool_pending b | jq -r .subject | tr "\n" " ")"; }')" = "2:1:0:s3 s4 "
+sp_fresh
+# shellcheck disable=SC2016
+check "ack that cannot be saved: rc 1, the batch as it was, no tmp file left" test "$(sp 'spool_append info s1 b && spool_claim && cp .outbox.batch before && ln -s /dev/full .outbox.batch.tmp && { spool_ack mail 1; echo "$?:$(cmp .outbox.batch before && echo same):$(compgen -G ".*.tmp")"; }')" = "1:same:"
+sp_fresh
+# shellcheck disable=SC2016
+check "a batch without the -- line is unreadable, not empty: kept, the queue untouched" test "$(sp 'spool_append info s1 b; echo junk > .outbox.batch; spool_claim; echo "$?:$SPOOL_ERR:$(cat .outbox.batch):$(wc -l < .outbox)"')" = "2:batch:junk:1"
+sp_fresh
+# shellcheck disable=SC2016
+check "claim while another holds the lock: busy" test "$(flock "$T/sp/.digest.lock" bash -c ". '$here/../lib/common.sh'; . '$here/../lib/spool.sh'; STATE_ROOT='$T/sp'; spool_claim; echo \"\$?:\$SPOOL_ERR\"")" = 2:busy
+rm -rf "$T/sp"
+
+section "the summary: carrying over an old batch"
+# Before 0.4.4 a batch was .outbox.sending plus .outbox.sending.sent (#208).
+printf 'https://hook.example/ONE\n' > "$T/etc/one.url"; printf 'https://hook.example/TWO\n' > "$T/etc/two.url"
+printf 'MAIL_TO=root@example.net\nNOTIFY_POLICY=digest\nNOTIFY=(webhook:%s webhook:%s)\n' "$T/etc/one.url" "$T/etc/two.url" > "$T/etc/relrotate.conf"
+printf '#!/usr/bin/env bash\ncat >/dev/null; exit 1\n' > "$T/sendmail-fail"; chmod +x "$T/sendmail-fail"
+# old1-old3 waiting: mail had all (a bare name, the oldest form), ONE had one, TWO none.
+old_pair() {
+    reset_logs; rm -f "$T"/state/.outbox*
+    for i in 1 2 3; do ev_line "old$i"; done > "$T/state/.outbox.sending"
+    printf 'mail\n1 webhook:%s\n' "$T/etc/one.url" > "$T/state/.outbox.sending.sent"
+    ev_line new1 > "$T/state/.outbox"
+}
+# mail got new1; ONE old2 old3 new1; TWO everything: nothing lost, nothing twice.
+got_each_once() {
+    local m; m="$(grep -oE 'web: [a-z]+[0-9]+$' "$T/log/mail" | cut -c6- | tr '\n' ' ')"
+    test "$m|$(sent_to /ONE)|$(sent_to /TWO)" = "new1 |old2 old3 new1 |old1 old2 old3 new1 "
+}
+old_pair
+check "old pair and a queued event: the digest succeeds" test "$(rc_of "$RR" digest)" = 0
+check "  each destination got exactly what it had not had" got_each_once
+check "  nothing is left of the old or the new batch" test -z "$(compgen -G "$T/state/.outbox.[bs]*" || true)"
+old_pair; rm "$T/state/.outbox"; touch "$T/fail-notify"
+RELROTATE_SENDMAIL="$T/sendmail-fail" "$RR" digest >/dev/null 2>&1 || true
+check "carried over while every send fails: events and counts are in the new batch" test "$(batch_events | jq -r .subject | tr '\n' ' ')|$(sed '/^--$/,$d' "$T/state/.outbox.batch" | sort | tr '\n' ' ')" = "old1 old2 old3 |1 webhook:$T/etc/one.url 3 mail "
+check "  and the old files are gone" test -z "$(compgen -G "$T/state/.outbox.sending*" || true)"
+rm -f "$T/fail-notify"; ev_line new1 > "$T/state/.outbox"; "$RR" digest >/dev/null 2>&1 || true
+check "  the next run: each destination gets exactly what it had not had" got_each_once
+old_pair; rm_refuses .outbox.sending
+rc=0; out="$("$RR" digest 2>&1)" || rc=$?
+command rm "$T/bin/rm"
+check "the old batch cannot be removed: exit 1, warned, nothing sent, one copy, the queue untouched" bash -c "[[ $rc == 1 && ! -e '$T/log/mail' && ! -e '$T/state/.outbox.batch' ]] && grep -q 'level=warning.*cannot remove the old batch $T/state/.outbox.sending;' <<<\"\$1\" && grep -q new1 '$T/state/.outbox' && test -s '$T/state/.outbox.sending.sent'" _ "$out"
+"$RR" digest >/dev/null 2>&1 || true
+check "  once it can: each destination gets exactly what it had not had" got_each_once
+old_pair; mkdir "$T/state/.outbox.batch.tmp"
+rc=0; out="$("$RR" digest 2>&1)" || rc=$?
+check "the new batch cannot be written: exit 1, warned, the old pair and the queue kept" bash -c "[[ $rc == 1 && ! -e '$T/log/mail' ]] && grep -q 'level=warning.*could not carry the waiting batch $T/state/.outbox.sending over' <<<\"\$1\" && test \$(wc -l < '$T/state/.outbox.sending') = 3 && test -s '$T/state/.outbox.sending.sent' && grep -q new1 '$T/state/.outbox'" _ "$out"
+rm -r "$T/state/.outbox.batch.tmp"; "$RR" digest >/dev/null 2>&1 || true
+check "  once it can: each destination gets exactly what it had not had" got_each_once
+old_pair; rm "$T/state/.outbox.sending"; ln -s /proc/self/mem "$T/state/.outbox.sending"
+rc=0; out="$("$RR" digest 2>&1)" || rc=$?
+check "an unreadable old batch is kept with its progress, alerted, exit 1" bash -c "[[ $rc == 1 && -L '$T/state/.outbox.sending' && -s '$T/state/.outbox.sending.sent' ]] && grep -q 'level=err.*cannot read the waiting batch $T/state/.outbox.sending ' <<<\"\$1\" && grep -q '^Subject:.*cannot read the waiting summary batch' '$T/log/mail'" _ "$out"
+old_pair; rm "$T/state/.outbox"; ev_line newer1 | batch_seed
+check "an old pair beside a waiting new batch: the new one goes first" test "$(rc_of "$RR" digest):$(sent_to /TWO)" = "0:newer1 "
+reset_logs
+check "  and the old one the next time, nothing lost" test "$(rc_of "$RR" digest):$(sent_to /TWO)" = "0:old1 old2 old3 "
+rm -f "$T"/state/.outbox* "$T/sendmail-fail"
+echo 'MAIL_TO=root@example.net' > "$T/etc/relrotate.conf"
 
 section "MIN_AGE_DAYS"
 jq --arg n "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg o "$(date -u -d '-10 days' +%Y-%m-%dT%H:%M:%SZ)" \
@@ -1616,7 +2072,9 @@ check "enable has no --dry-run" test "$(rc_of "$RR" enable web -n)" = 2
 check "enable without an app exits 2" test "$(rc_of "$RR" enable)" = 2
 check "enable says nothing about notifications when MAIL_TO is set" bash -c "! '$RR' enable web | grep -q 'journal only'"
 cp "$T/etc/relrotate.conf" "$T/etc/relrotate.conf.bak"; : > "$T/etc/relrotate.conf"
-check "enable without MAIL_TO or NOTIFY points at relrotate.conf" bash -c "'$RR' enable web | grep -q 'journal only.*MAIL_TO or NOTIFY in $T/etc/relrotate.conf'"
+check "  nor with the root default (#213)" bash -c "! '$RR' enable web | grep -q 'journal only'"
+echo 'MAIL_TO=none' > "$T/etc/relrotate.conf"
+check "enable with MAIL_TO=none and no NOTIFY points at relrotate.conf" bash -c "'$RR' enable web | grep -q 'journal only.*MAIL_TO or NOTIFY in $T/etc/relrotate.conf'"
 check "  disable does not" bash -c "! '$RR' disable web | grep -q 'journal only'"
 mv "$T/etc/relrotate.conf.bak" "$T/etc/relrotate.conf"
 
@@ -1626,6 +2084,7 @@ cp "$T/etc/relrotate.conf" "$T/etc/relrotate.conf.bak"
 check "setup with notifications already set says so" bash -c "'$RR' setup </dev/null | grep -q 'already set'"
 check "  and changes nothing" cmp -s "$T/etc/relrotate.conf" "$T/etc/relrotate.conf.bak"
 printf '# top\nMAIL_TO=""\nNOTIFY=()\n# end\n' > "$T/etc/relrotate.conf"; cp "$T/etc/relrotate.conf" "$T/etc/empty.conf"
+check "setup asks when mail goes to root only by default, and says so (#213)" bash -c "out=\$('$RR' setup </dev/null) && grep -q 'root account by default' <<<\"\$out\" && ! grep -q 'already set' <<<\"\$out\""
 check "setup at end of input changes nothing" bash -c "'$RR' setup </dev/null >/dev/null && cmp -s '$T/etc/relrotate.conf' '$T/etc/empty.conf'"
 check "setup answered no twice changes nothing" bash -c "printf 'n\n\n' | '$RR' setup >/dev/null && cmp -s '$T/etc/relrotate.conf' '$T/etc/empty.conf'"
 check "setup refuses a URL that is not https (exit 2)" test "$(printf 'n\ny\ndiscord\nhttp://x.example/hook\n' | rc_of "$RR" setup)" = 2
@@ -1683,6 +2142,15 @@ check "  a recipe that does not load is reported" grep -q 'FAIL  recipe does not
 check "  the next update is named" grep -q 'note  next update installs 1.3.0' <<<"$out"
 check "  mail is checked" grep -q 'ok    mail to root@example.net' <<<"$out"
 check "doctor on a good app exits 0" bash -c "RELROTATE_CONF_DIR='$T/etc3' '$RR' doctor web >/dev/null 2>&1"
+cp "$T/etc3/relrotate.conf" "$T/etc3.conf"; echo 'MAIL_TO=""' > "$T/etc3/relrotate.conf"
+out="$(RELROTATE_CONF_DIR="$T/etc3" "$RR" doctor web 2>&1)" || true
+check "doctor names the root default (#213)" grep -qF "ok    mail to root (default) via $T/bin/sendmail" <<<"$out"
+rc=0; out="$(RELROTATE_CONF_DIR="$T/etc3" RELROTATE_SENDMAIL=/nonexistent/sendmail "$RR" doctor web 2>&1)" || rc=$?
+check "  without a sendmail it is a problem" bash -c "[[ $rc == 1 ]] && grep -qF 'FAIL  mail to root (default): no sendmail found' <<<\"\$1\"" _ "$out"
+echo 'MAIL_TO=none' > "$T/etc3/relrotate.conf"
+rc=0; out="$(RELROTATE_CONF_DIR="$T/etc3" RELROTATE_SENDMAIL=/nonexistent/sendmail "$RR" doctor web 2>&1)" || rc=$?
+check "  MAIL_TO=none: journal only, no mail check" bash -c "[[ $rc == 0 ]] && grep -qF 'note  MAIL_TO=none and no NOTIFY: results go to the journal only' <<<\"\$1\" && ! grep -q 'mail to' <<<\"\$1\"" _ "$out"
+mv "$T/etc3.conf" "$T/etc3/relrotate.conf"
 : > "$T/empty.json"
 out="$(STUB_RELEASES="$T/empty.json" RELROTATE_CONF_DIR="$T/etc3" "$RR" doctor web 2>&1)" || true
 check "a failing release check is reported" grep -q 'FAIL  release check fails: .*empty response' <<<"$out"
@@ -2068,7 +2536,257 @@ chmod 755 "$T/state/ctrw"
 check "revert: the incomplete marker cannot be written: exit 1" test "$rc" = 1
 check "  logged and alerted" bash -c "grep -q 'event=state-write-failed' <<<\"\$1\" && grep -q 'state write FAILED' '$T/log/mail'" _ "$out"
 rm -rf "$T/state/ws" "$T/state/ctrw" "$T/etc/apps.d/ws.conf" "$T/etc/apps.d/ctrw.conf"
+reset_logs; ctr_fresh; "$RR" update ctr >/dev/null 2>&1; : > "$T/log/mail"
+echo "on_rollback() { chmod 555 '$T/state/ctr'; }" >> "$T/etc/apps.d/ctr.conf"
+touch "$T/fail-reload"
+rc=0; out="$("$RR" rollback ctr 2>&1)" || rc=$?
+chmod 755 "$T/state/ctr"; rm -f "$T/fail-reload"
+check "incomplete rollback, the incomplete marker cannot be written: exit 1" test "$rc" = 1
+check "  logs event=state-write-failed for it" grep -q 'event=state-write-failed.*marker=incomplete.*recorded=1.3.0' <<<"$out"
+check "  alerts: state write failed, adopt" bash -c "grep -q 'state write FAILED' '$T/log/mail' && grep -q 'relrotate adopt ctr' '$T/log/mail'"
+reset_logs; web_install_old; web_recipe minor api-digest
+echo "post_flip() { chmod 555 '$T/state/web'; kill -TERM \$\$; sleep 0.1; }" >> "$T/etc/apps.d/web.conf"
+rc=0; out="$("$RR" update web 2>&1)" || rc=$?
+chmod 755 "$T/state/web"
+check "TERM after the flip, state dir unwritable: still exits 143 (#173)" test "$rc" = 143
+check "  logs event=state-write-failed once, for incomplete" test "$(grep -c 'event=state-write-failed' <<<"$out"):$(grep -c 'event=state-write-failed.*marker=incomplete.*recorded=none' <<<"$out")" = 1:1
+check "  one alert, saying what may be on disk; no INTERRUPTED mail" bash -c "[[ \$(grep -c '^Subject:.*state write FAILED for web, 1.3.0 or a mix of it with 1.2.3 is on disk' '$T/log/mail') == 1 ]] && ! grep -q INTERRUPTED '$T/log/mail'"
+# The signal above arrives in a hook, where errexit is off; between two health
+# attempts it is on, and a failing cleanup must not turn 143 into 1.
+reset_logs; web_install_old; web_recipe minor api-digest; touch "$T/unhealthy"
+echo "sleep() { chmod 555 '$T/state/web'; kill -TERM \$\$; command sleep 0.1; }" >> "$T/etc/apps.d/web.conf"
+rc=0; "$RR" update web >/dev/null 2>&1 || rc=$?
+chmod 755 "$T/state/web"; rm -f "$T/unhealthy"
+check "  the same with errexit on: still 143" test "$rc" = 143
 fi
+# A directory in place of NAME.tmp fails that one state write, also as root.
+# The earlier writes succeed, so each of rollback's writes gets its turn.
+for m in skip installed previous unhealthy last-result; do
+    web_on_new
+    echo "on_rollback() { mkdir '$T/state/web/$m.tmp'; }" >> "$T/etc/apps.d/web.conf"
+    [[ "$m" != unhealthy ]] || touch "$T/unhealthy"
+    rc=0; out="$("$RR" rollback web 2>&1)" || rc=$?
+    rm -f "$T/unhealthy"
+    check "rollback, the $m write fails: exit 1, logged" bash -c "[[ $rc == 1 ]] && grep -q 'event=state-write-failed.*marker=$m.*live=1.2.3' <<<\"\$1\"" _ "$out"
+    check "  alerted: 1.2.3 is on disk, adopt" bash -c "grep -q 'state write FAILED for web, 1.2.3 is on disk' '$T/log/mail' && grep -q 'relrotate adopt web' '$T/log/mail'"
+done
+# A directory in place of a marker fails that one removal, also as root (#175).
+# After an update (HOOK-END true) or its revert (false): HOOK-END MARKER LIVE
+while read -r end m live; do
+    reset_logs; web_install_old; web_recipe minor api-digest
+    echo "post_flip() { mkdir '$T/state/web/$m'; $end; }" >> "$T/etc/apps.d/web.conf"
+    rc=0; out="$("$RR" update web 2>&1)" || rc=$?
+    check "update ($end), removing $m fails: exit 1, logged (#175)" bash -c "[[ $rc == 1 ]] && grep -q 'event=state-write-failed.*marker=$m.*live=$live ' <<<\"\$1\"" _ "$out"
+    check "  alerted: $live is on disk, adopt" bash -c "grep -q 'state write FAILED for web, $live is on disk' '$T/log/mail' && grep -q 'could not remove $m ' '$T/log/mail' && grep -q 'relrotate adopt web' '$T/log/mail'"
+done <<'END'
+true unhealthy 1.3.0
+true failed-notified 1.3.0
+false unhealthy 1.2.3
+false failed-notified 1.2.3
+END
+for m in incomplete unhealthy failed-notified; do
+    web_on_new
+    echo "on_rollback() { mkdir '$T/state/web/$m'; }" >> "$T/etc/apps.d/web.conf"
+    rc=0; out="$("$RR" rollback web 2>&1)" || rc=$?
+    check "rollback, removing $m fails: exit 1, logged (#175)" bash -c "[[ $rc == 1 ]] && grep -q 'event=state-write-failed.*marker=$m.*live=1.2.3 ' <<<\"\$1\"" _ "$out"
+    check "  alerted: 1.2.3 is on disk, adopt" bash -c "grep -q 'state write FAILED for web, 1.2.3 is on disk' '$T/log/mail' && grep -q 'relrotate adopt web' '$T/log/mail'"
+done
+reset_logs; web_install_old; web_recipe minor api-digest; mkdir -p "$T/state/web"
+echo 1.2.3 > "$T/state/web/unhealthy"
+echo "healthcheck() { rm '$T/state/web/unhealthy'; mkdir '$T/state/web/unhealthy'; }" >> "$T/etc/apps.d/web.conf"
+rc=0; out="$("$RR" update web 2>&1)" || rc=$?
+check "recheck passes, removing unhealthy fails: exit 1, logged (#175)" bash -c "[[ $rc == 1 ]] && grep -q 'event=state-write-failed.*marker=unhealthy.*live=1.2.3 ' <<<\"\$1\"" _ "$out"
+check "  alerted; nothing installed" bash -c "grep -q 'state write FAILED for web, 1.2.3 is on disk' '$T/log/mail' && [[ \$(readlink '$T/www/demo') == '$T/www/demo-releases/1.2.3' ]]"
+# The recheck's last-result write, healthy again and still unhealthy (#177): HEALTHY RECORD
+while read -r healthy record; do
+    reset_logs; web_install_old; web_recipe minor api-digest; mkdir -p "$T/state/web/last-result.tmp"
+    echo 1.2.3 > "$T/state/web/unhealthy"
+    (( healthy )) || touch "$T/unhealthy"
+    rc=0; out="$("$RR" update web 2>&1)" || rc=$?
+    rm -f "$T/unhealthy"
+    check "recheck (healthy=$healthy), the last-result write fails: exit 1, logged (#177)" bash -c "[[ $rc == 1 ]] && grep -q 'event=state-write-failed.*marker=last-result.*live=1.2.3 ' <<<\"\$1\"" _ "$out"
+    check "  alerted, with the result that was not recorded; nothing installed" bash -c "grep -q 'state write FAILED for web, 1.2.3 is on disk' '$T/log/mail' && grep -qF 'Not recorded: $record' '$T/log/mail' && [[ \$(readlink '$T/www/demo') == '$T/www/demo-releases/1.2.3' ]]"
+done <<'END'
+1 healthy again: 1.2.3 passes its health check.
+0 still UNHEALTHY: 1.2.3 fails its health check (checked
+END
+# The update outcomes' last-result write (#173): HOOK-END LIVE RECORD
+while read -r end live record; do
+    reset_logs; web_install_old; web_recipe minor api-digest
+    echo "post_flip() { mkdir '$T/state/web/last-result.tmp'; $end; }" >> "$T/etc/apps.d/web.conf"
+    rc=0; out="$("$RR" update web 2>&1)" || rc=$?
+    check "update ($end), the last-result write fails: exit 1, logged" bash -c "[[ $rc == 1 ]] && grep -q 'event=state-write-failed.*marker=last-result.*live=$live' <<<\"\$1\"" _ "$out"
+    check "  alerted, with the result that was not recorded" bash -c "grep -q 'state write FAILED for web, $live is on disk' '$T/log/mail' && grep -qF 'Not recorded: $record' '$T/log/mail'"
+done <<'END'
+true 1.3.0 updated 1.2.3 -> 1.3.0.
+false 1.2.3 failed 1.3.0 (post_flip hook failed), rolled back to 1.2.3.
+END
+# TERM/INT (#173): each of the handler's writes alone. HOOK MARKER
+while read -r hook m; do
+    reset_logs; web_install_old; web_recipe minor api-digest; mkdir -p "$T/state/web"
+    [[ "$m" != maintenance ]] || echo 1.3.0 > "$T/state/web/maintenance"
+    echo "$hook() { mkdir '$T/state/web/$m.tmp'; kill -TERM \$\$; sleep 0.1; }" >> "$T/etc/apps.d/web.conf"
+    rc=0; out="$("$RR" update web 2>&1)" || rc=$?
+    check "TERM in $hook, the $m write fails: exit 143, logged once" test "$rc:$(grep -c 'event=state-write-failed' <<<"$out"):$(grep -c "event=state-write-failed.*marker=$m " <<<"$out")" = 143:1:1
+    check "  one alert, no INTERRUPTED mail" bash -c "[[ \$(grep -c '^Subject:.*state write FAILED' '$T/log/mail') == 1 ]] && ! grep -q INTERRUPTED '$T/log/mail'"
+done <<'END'
+post_flip incomplete
+post_flip maintenance
+post_flip last-result
+pre_update last-result
+END
+reset_logs; web_install_old; web_recipe minor api-digest
+# shellcheck disable=SC2016  # $$ is written into the recipe literally
+echo 'post_flip() { mkdir "$STATE_DIR/last-result.tmp"; }; notify() { [[ "$1" == "state write"* ]] || return 0; kill -TERM $$; sleep 0.1; }' >> "$T/etc/apps.d/web.conf"
+rc=0; out="$("$RR" update web 2>&1)" || rc=$?
+check "TERM during the state-write-failed alert: 143, logged once, nothing more recorded (#173)" \
+    test "$rc:$(grep -c 'event=state-write-failed' <<<"$out"):$([[ -e "$T/state/web/incomplete" ]] && echo blocked || echo free)" = 143:1:free
+rm -rf "$T/state/web"
+
+# The release check's bookkeeping writes only log (#181). A directory at NAME.tmp fails the write.
+jq --arg n "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    'map(.published_at = (if .tag_name == "v1.3.0" then $n else "2020-01-01T00:00:00Z" end))' \
+    "$T/releases.json" > "$T/rel-young.json"
+for m in last-check waiting notified; do
+    reset_logs; web_install_old; web_recipe minor api-digest; mkdir -p "$T/state/web/$m.tmp"
+    [[ "$m" != waiting ]] || echo MIN_AGE_DAYS=3 >> "$T/etc/apps.d/web.conf"
+    rel="$T/releases.json"; new=1.3.0
+    [[ "$m" != waiting ]] || { rel="$T/rel-young.json"; new=1.2.4; }
+    rc=0; out="$(STUB_RELEASES="$rel" "$RR" update web 2>&1)" || rc=$?
+    check "the $m write fails: logged, exit 0 (#181)" bash -c "[[ $rc == 0 ]] && grep -q 'event=state-write-failed marker=$m\$' <<<\"\$1\"" _ "$out"
+    check "  $new is installed and recorded" test "$(readlink "$T/www/demo"):$(cat "$T/state/web/installed")" = "$T/www/demo-releases/$new:$new"
+done
+# The removals; a recipe rm() fails that one: MARKER CONTENT
+while read -r m content; do
+    reset_logs; web_install_old; web_recipe minor api-digest; mkdir -p "$T/state/web"
+    echo "$content" > "$T/state/web/$m"
+    echo "rm() { [[ \"\${*: -1}\" != */state/web/$m ]] || return 1; command rm \"\$@\"; }" >> "$T/etc/apps.d/web.conf"
+    rc=0; out="$("$RR" update web 2>&1)" || rc=$?
+    check "removing $m fails after the check: logged, exit 0 (#181)" bash -c "[[ $rc == 0 ]] && grep -q 'event=state-write-failed marker=$m\$' <<<\"\$1\"" _ "$out"
+    check "  1.3.0 is installed" test "$(readlink "$T/www/demo")" = "$T/www/demo-releases/1.3.0"
+done <<'END'
+check-failed earlier failure
+waiting 1.3.0 unknown
+skip 1.2.4
+END
+reset_logs; web_install_old; web_recipe minor api-digest; "$RR" update web >/dev/null 2>&1
+mkdir "$T/state/web/last-result.tmp"
+rc=0; out="$("$RR" update web 2>&1)" || rc=$?
+check "up to date, the 'last-result ok' write fails: logged, exit 0 (#181)" bash -c "[[ $rc == 0 ]] && grep -q 'event=state-write-failed marker=last-result\$' <<<\"\$1\"" _ "$out"
+rm -rf "$T/state/web"
+
+section "unwritable state dir: every command fails loudly"
+# No chmod 555 (root ignores it). Three ways in: every state write, removal and
+# the work dir fail (ro_state); a directory sits where the lock file goes; the
+# chmod in load_recipe fails (read-only filesystem, or not the directory's owner).
+STATE_MARKERS="installed previous last-check last-result waiting notified check-failed held skip incomplete maintenance unhealthy failed-notified"
+# shellcheck disable=SC2016  # written into the recipe literally
+no_workdir() { echo 'mktemp() { [[ "$*" != *"$STATE_DIR/work."* ]] || return 1; command mktemp "$@"; }' >> "$T/etc/apps.d/web.conf"; }
+ro_state() {
+    local m; for m in $STATE_MARKERS; do mkdir -p "$T/state/web/$m.tmp"; done
+    no_workdir
+    # shellcheck disable=SC2016
+    echo 'rm() { local a; for a in "$@"; do [[ "$a" != "$STATE_DIR/"* || ! -e "$a" ]] || return 1; done; command rm "$@"; }' >> "$T/etc/apps.d/web.conf"
+}
+sweep_case() {   # CASE: app web ready for that command; sets CMD
+    reset_logs; web_install_old; web_recipe minor api-digest; mkdir -p "$T/state/web"; echo 1.2.3 > "$T/state/web/installed"
+    CMD=(update web)
+    case "$1" in
+        up-to-date) "$RR" update web >/dev/null 2>&1; reset_logs ;;
+        rollback) web_on_new; CMD=(rollback web) ;;
+        adopt) CMD=(adopt web 1.3.0) ;;
+        takeover) CMD=(adopt web); echo "failed 1.3.0" > "$T/state/web/last-result"; echo "1.3.0 x" > "$T/state/web/failed-notified" ;;
+        hold) CMD=(hold web) ;;
+        unhold) CMD=(unhold web); echo x > "$T/state/web/held" ;;
+        unskip) CMD=(unskip web); echo 1.3.0 > "$T/state/web/skip" ;;
+    esac
+}
+sweep_run() { rc=0; out="$("$RR" "${CMD[@]}" </dev/null 2>&1)" || rc=$?; }
+mails() { local n; n="$(grep -c "^Subject:.*$1" "$T/log/mail" 2>/dev/null)" || true; echo "${n:-0}"; }
+snap() { grep -r . "$T/state/web" 2>/dev/null | sort; readlink "$T/www/demo"; }
+# State writes fail: CASE RC MARKER ALERTS (up-to-date: exit 0 is the documented result, #181)
+while read -r c want m alerts; do
+    sweep_case "$c"
+    if [[ "$c" == after-flip ]]; then
+        echo "post_flip() { local m; for m in $STATE_MARKERS; do mkdir -p '$T/state/web/'\$m.tmp; done; return 1; }" >> "$T/etc/apps.d/web.conf"
+    else ro_state; fi
+    sweep_run
+    check "writes fail, $c: exit $want, state-write-failed for $m" bash -c "[[ $rc == $want ]] && grep -Eq 'level=err.*event=state-write-failed marker=$m( |\$)' <<<\"\$1\"" _ "$out"
+    check "  state write alerts: $alerts" test "$(mails 'state write FAILED')" = "$alerts"
+    [[ "$c" != update ]] || check "  work dir: logged, the one alert carries the reason, nothing installed (#187)" bash -c "grep -q 'event=update-failed version=1.3.0 reason=\"could not create the work directory in $T/state/web\"' <<<\"\$1\" && grep -qF 'Not recorded: failed 1.3.0 (could not create the work directory in $T/state/web), nothing changed.' '$T/log/mail' && [[ \$(readlink '$T/www/demo') == '$T/www/demo-releases/1.2.3' ]]" _ "$out"
+done <<'END'
+up-to-date 0 last-result 0
+update 1 last-result 1
+after-flip 1 last-result 1
+rollback 1 skip 1
+adopt 1 installed 1
+takeover 1 failed-notified 1
+hold 1 held 0
+unhold 1 held 0
+unskip 1 skip 0
+END
+# adopt's later writes, one at a time
+for m in incomplete last-result; do
+    sweep_case adopt
+    if [[ "$m" == incomplete ]]; then mkdir "$T/state/web/$m"; else mkdir "$T/state/web/$m.tmp"; fi
+    sweep_run
+    check "adopt, $m fails: exit 1, logged and alerted" bash -c "[[ $rc == 1 ]] && grep -q 'event=state-write-failed marker=$m ' <<<\"\$1\" && grep -q 'state write FAILED' '$T/log/mail'" _ "$out"
+done
+# Only the dedupe write fails: logged, and every run mails and says so (#211).
+sweep_case update; echo 'pre_update() { false; }' >> "$T/etc/apps.d/web.conf"; mkdir "$T/state/web/failed-notified.tmp"
+for i in 1 2; do
+    sweep_run
+    check "failed-notified write fails, run $i: exit 1, logged (#211)" bash -c "[[ $rc == 1 ]] && grep -q 'level=err.*event=state-write-failed marker=failed-notified\$' <<<\"\$1\"" _ "$out"
+done
+check "  both runs mail, each says it repeats" test "$(mails 'failed before install'):$(grep -c "so it repeats on every run until $T/state/web/failed-notified can be written\." "$T/log/mail")" = 2:2
+# Only the work dir fails: the usual failure before install, mailed once (#187).
+sweep_case update; no_workdir; sweep_run
+check "no work dir, state writable: exit 1, recorded and mailed (#187)" bash -c "[[ $rc == 1 && \$(cat '$T/state/web/last-result') == 'failed 1.3.0 (could not create the work directory in $T/state/web), nothing changed' ]] && grep -q 'update to 1.3.0 failed before install' '$T/log/mail'"
+: > "$T/log/mail"; sweep_run
+check "  the next run fails again without a second mail" test "$rc:$(mails 'failed before install')" = 1:0
+sweep_case update; no_workdir; CMD=(update -n web); sweep_run
+check "  dry run: exit 1, logged, no mail" bash -c "[[ $rc == 1 ]] && grep -q 'event=update-failed' <<<\"\$1\" && [[ ! -s '$T/log/mail' ]]" _ "$out"
+for c in up-to-date update rollback adopt takeover hold unhold unskip; do
+    sweep_case "$c"; rm -f "$T/state/web/lock"; mkdir "$T/state/web/lock"
+    before="$(snap)"; sweep_run
+    check "lock cannot be opened, $c: exit 1, logged, one alert" bash -c "[[ $rc == 1 && $(mails 'cannot open the lock file') == 1 ]] && grep -q 'level=err.*cannot open the lock file' <<<\"\$1\"" _ "$out"
+    check "  nothing changed" test "$(snap)" = "$before"
+done
+sweep_case update; mkdir "$T/state/web/lock"; CMD=(update -n web); sweep_run
+check "lock cannot be opened, dry run: exit 1, logged, no mail" bash -c "[[ $rc == 1 ]] && grep -q 'level=err.*cannot open the lock file' <<<\"\$1\" && [[ ! -s '$T/log/mail' ]]" _ "$out"
+# A failed chmod alone does not end the run, so a read-only filesystem gets to the alerts above.
+for c in up-to-date update rollback adopt takeover hold unhold unskip; do
+    sweep_case "$c"
+    # shellcheck disable=SC2016
+    echo 'chmod() { [[ "${*: -1}" != "$STATE_DIR" ]] || return 1; command chmod "$@"; }' >> "$T/etc/apps.d/web.conf"
+    sweep_run
+    check "chmod of the state dir fails, $c: logged, the command still works" bash -c "[[ $rc == 0 ]] && grep -q 'level=err.*cannot set the mode of the state directory' <<<\"\$1\"" _ "$out"
+done
+sweep_case update; rm -rf "$T/state/web"; : > "$T/state/web"; sweep_run
+check "the state dir cannot be created: exit 1, logged" bash -c "[[ $rc == 1 ]] && grep -q 'level=err.*cannot create the state directory' <<<\"\$1\"" _ "$out"
+rm -f "$T/state/web"
+# update-all with a summary: the alert arrives in it, or at once when the queue is unwritable.
+printf 'MAIL_TO=root@example.net\nNOTIFY_POLICY=digest\n' > "$T/etc/relrotate.conf"
+for blocked in nothing .outbox '.outbox .digest.lock'; do
+    sweep_case update; ro_state
+    rm -rf "$T/etc2" "$T/state/.outbox" "$T/state/.outbox.batch" "$T/state/.digest.lock"
+    mkdir -p "$T/etc2/apps.d"; cp "$T/etc/apps.d/web.conf" "$T/etc/relrotate.conf" "$T/etc2/"; mv "$T/etc2/web.conf" "$T/etc2/apps.d/"
+    [[ "$blocked" == nothing ]] || for m in $blocked; do mkdir "$T/state/$m"; done
+    rc=0; out="$(RELROTATE_CONF_DIR="$T/etc2" "$RR" update-all 2>&1)" || rc=$?
+    check "update-all digest, blocked: $blocked: exit 1, logged, the alert is mailed" bash -c "[[ $rc == 1 ]] && grep -q 'event=state-write-failed marker=last-result ' <<<\"\$1\" && grep -q 'state write FAILED' '$T/log/mail'" _ "$out"
+    [[ "$blocked" != .outbox ]] || check "  queue unopenable: the err line names it, not 'empty', one alert (#196)" bash -c "grep -q 'level=err.*cannot open the queue file $T/state/.outbox ' <<<\"\$1\" && ! grep -q digest-empty <<<\"\$1\" && [[ $(mails 'cannot open the summary queue file') == 1 ]]" _ "$out"
+done
+check "  digest lock unopenable: the err line names the file, not another run (#191)" bash -c "grep -q 'level=err.*cannot open the lock file $T/state/.digest.lock' <<<\"\$1\" && ! grep -q 'another relrotate digest' <<<\"\$1\"" _ "$out"
+check "  and one alert is mailed at once (#191)" test "$(mails 'cannot open the digest lock file')" = 1
+# The queue is writable here: the alert must not wait in the summary that cannot be sent.
+reset_logs; rm -rf "$T/state/.outbox" "$T/state/.outbox.batch"
+rc=0; out="$("$RR" digest 2>&1)" || rc=$?
+check "digest, lock unopenable: exit 1, mailed, not queued (#191)" bash -c "[[ $rc == 1 && $(mails 'cannot open the digest lock file') == 1 && ! -s '$T/state/.outbox' ]] && grep -q 'level=err.*cannot open the lock file' <<<\"\$1\"" _ "$out"
+reset_logs; rm -r "$T/state/.digest.lock"
+rc=0; out="$(flock "$T/state/.digest.lock" "$RR" digest 2>&1)" || rc=$?
+check "digest, lock held: exit 1, says another run, no mail" bash -c "[[ $rc == 1 && ! -e '$T/log/mail' ]] && grep -q 'level=err.*another relrotate digest is running' <<<\"\$1\"" _ "$out"
+rm -rf "$T/etc2" "$T/state/web" "$T/state/.outbox" "$T/state/.outbox.batch" "$T/state/.digest.lock"
+echo 'MAIL_TO=root@example.net' > "$T/etc/relrotate.conf"
 
 section "leftovers of a killed run, and a backup cut short"
 reset_logs; web_install_old; web_recipe minor api-digest
@@ -2190,12 +2908,12 @@ if command -v sqlite3 >/dev/null; then
     check "  BACKUP_DIR is private" test "$(find "$bk" -maxdepth 0 -perm 0700 | wc -l)" = 1
     backup_recipe "backup_sqlite '$db' db" "BACKUP_KEEP=2"
     mkdir -m 0700 "$bk"
-    for i in 1 2 3; do touch -d "-$i days" "$bk/db-1.0.$i-2020010100000$i.sqlite3"; done
+    for i in 1 2 3; do touch "$bk/db-1.0.$i-2020010100000$i.sqlite3"; done
     touch "$bk/other-1.0.0-20200101000000.sqlite3"
-    # same prefix, another name: must never count as "db" (all older than the db ones)
-    for i in 4 5 6; do touch -d "-$i days" "$bk/db-old-1.0.$i-2020010100000$i.sqlite3"; done
+    # same prefix, another name: must never count as "db" (stamped newer than those)
+    for i in 4 5 6; do touch "$bk/db-old-1.0.$i-2020010100000$i.sqlite3"; done
     "$RR" update web >/dev/null 2>&1
-    check "BACKUP_KEEP: the newest 2 of a name are kept" bash -c "test \$(ls '$bk'/db-[0-9]* | wc -l) = 2 && test -e '$bk/db-1.0.1-20200101000001.sqlite3' && ls '$bk'/db-1.2.3-* >/dev/null"
+    check "BACKUP_KEEP: the newest 2 of a name are kept" bash -c "test \$(ls '$bk'/db-[0-9]* | wc -l) = 2 && test -e '$bk/db-1.0.3-20200101000003.sqlite3' && ls '$bk'/db-1.2.3-* >/dev/null"
     check "  other names are left alone" test -e "$bk/other-1.0.0-20200101000000.sqlite3"
     check "  a name that starts the same (db-old) is left alone" test "$(find "$bk" -name 'db-old-*' | wc -l)" = 3
     chmod 0755 "$bk"; backup_recipe "backup_sqlite '$db' db"; mkdir -m 0755 "$bk"
@@ -2237,6 +2955,69 @@ check "BACKUP_DIR must be absolute" test "$(rc_of "$RR" check web)" = 2
 backup_recipe "backup_pg pg-ctr postgres app" "current_version() { echo 1.2.3-rc1; }"
 check "a prerelease version is made safe in the file name" \
     bash -c "'$RR' update web 2>/dev/null; ls '$bk' | grep -qxE \"app-1\\.2\\.3_rc1-[0-9]{14}\\.sql\\.gz\""
+# A further backup from the same installed version is a retry's: named and
+# pruned apart, so retries never push out the first one (#156, #162).
+prune() {   # BACKUP_KEEP, on name app: the helper alone, without an update
+    bash -c ". '$here/../lib/backup.sh'; log() { :; }; BACKUP_DIR='$bk' BACKUP_KEEP=$1; backup_prune app sql.gz"
+}
+backup_recipe "backup_pg pg-ctr postgres app" "BACKUP_KEEP=2"
+mkdir -p "$bk"; first="$bk/app-1.2.3-20200101000000.sql.gz"; touch "$first"
+check "a second backup from the same installed version succeeds" "$RR" update web
+check "  it is named .retry.<ext>" bash -c "ls '$bk' | grep -qxE 'app-1\.2\.3-[0-9]{14}\.retry\.sql\.gz' && test \$(ls '$bk' | wc -l) = 2"
+# Many retries (the app put back on 1.2.3 each time), no maintenance mark.
+for i in 1 2 3; do web_install_old; "$RR" update web >/dev/null 2>&1; done
+check "many retries keep the backup from before the first attempt (#162)" test -e "$first"
+check "  retry backups are pruned to BACKUP_KEEP" test "$(find "$bk" -name 'app-*.retry.sql.gz' | wc -l)" = 2
+# The same end to end (#162): a release whose health check fails after the flip
+# is reverted and tried again by later runs, with a failed release check and a
+# pre_update that fails before its backup in between. Two plain 1.2.3 backups
+# are already there, so every backup here, the first attempt's too, is a retry.
+backup_recipe "[[ ! -e '$T/fail-pre' ]] || return 1; backup_pg pg-ctr postgres app" "BACKUP_KEEP=2"
+echo "healthcheck() { [[ \"\$(cat \"\$TARGET/VERSION\")\" == 'demo 1.2.3' ]]; }" >> "$T/etc/apps.d/web.conf"
+mkdir -p "$bk"; touch "$bk/app-1.2.3-20200101000001.sql.gz" "$bk/app-1.2.3-20200101000002.sql.gz"
+retry_max=0
+attempt() {   # one update run, which must fail; notes the largest retry set seen
+    local rc=0 n
+    "$RR" update web >/dev/null 2>&1 || rc=$?
+    n="$(find "$bk" -name 'app-*.retry.sql.gz' | wc -l)"
+    (( n <= retry_max )) || retry_max=$n
+    (( rc != 0 ))
+}
+check "first attempt fails" attempt
+check "  and is reverted" bash -c "grep -q 'rolled back to 1.2.3' '$T/log/mail' && test \"\$(readlink '$T/www/demo')\" = '$T/www/demo-releases/1.2.3'"
+first="$(find "$bk" -name 'app-1.2.3-*.retry.sql.gz')"
+check "  its backup is a retry's: a plain 1.2.3 one is there" test -f "$first"
+echo '[]' > "$T/releases-none.json"
+STUB_RELEASES="$T/releases-none.json" check "a failed release check in between" attempt
+check "  it was the release check" test -s "$T/state/web/check-failed"
+check "the next run retries the release" attempt
+touch "$T/fail-pre"
+check "a failure before the flip in between" attempt
+check "  it was pre_update" grep -q 'pre_update hook failed' "$T/state/web/last-result"
+rm -f "$T/fail-pre"
+for i in 1 2; do check "retry $i after that is reverted too" attempt; done
+check "four runs reached the backup, the two in between did not" test "$(grep -c 'pg_dumpall' "$T/log/podman")" = 4
+check "reverted release retried: the plain backups are still the two from before the first attempt (#162)" \
+    test "$(cd "$bk" && find . -type f ! -name '*.retry.*' -printf '%f\n' | sort | tr '\n' ' ')" = "app-1.2.3-20200101000001.sql.gz app-1.2.3-20200101000002.sql.gz "
+check "  the retry set never exceeds BACKUP_KEEP" test "$retry_max" = 2
+check "  and the first attempt's backup, the oldest retry, is pruned" bash -c "test -n '$first' && ! test -e '$first'"
+rm -rf "$bk"; mkdir -p "$bk"
+for i in 1 2 3; do touch "$bk/app-1.2.$i-2020010100000$i.sql.gz"; done
+for i in 4 5 6; do touch "$bk/app-1.2.3-2020010100000$i.retry.sql.gz"; done
+prune 2
+check "each set is pruned to BACKUP_KEEP on its own" \
+    test "$(cd "$bk" && echo *)" = "app-1.2.2-20200101000002.sql.gz app-1.2.3-20200101000003.sql.gz app-1.2.3-20200101000005.retry.sql.gz app-1.2.3-20200101000006.retry.sql.gz"
+rm -rf "$bk"; mkdir -p "$bk"
+# The higher version has the older stamp: the order is the stamp, not the name.
+touch "$bk/app-1.3.0-20200101000001.sql.gz" "$bk/app-1.2.3-20200101000002.sql.gz"
+touch -d "-1 day" "$bk/app-1.2.3-20200101000002.sql.gz"
+prune 1
+check "newest by the stamp in the name, not by mtime (#167)" test "$(cd "$bk" && echo *)" = app-1.2.3-20200101000002.sql.gz
+backup_recipe "backup_pg pg-ctr postgres app"
+mkdir -p "$bk" "$T/state/web"; touch "$bk/app-1.2.2-20200101000000.sql.gz" "$bk/app-1.2.3-20200101000000.retry.sql.gz"
+echo 1.2.3 > "$T/state/web/installed"; echo 1.3.0 > "$T/state/web/maintenance"
+check "the first backup from another installed version is plain, also under maintenance" \
+    bash -c "'$RR' update web >/dev/null 2>&1 && ls '$bk' | grep -v 20200101 | grep -qxE 'app-1\.2\.3-[0-9]{14}\.sql\.gz'"
 rm -rf "$bk"; web_recipe minor api-digest
 
 section "rootless quadlet: its owner's account does the file work"
@@ -2491,20 +3272,104 @@ check "a retry that passes installs 1.3.0 and clears maintenance" \
 sec_recipe; touch "$T/unhealthy"; sec_update || true; rm -f "$T/unhealthy"
 check "rollback from maintenance: back on 1.2.3, 1.3.0 skipped, marker gone" \
     bash -c "'$RR' rollback web >/dev/null 2>&1 && test \"\$(readlink '$T/www/demo')\" = '$T/www/demo-releases/1.2.3' && test \"\$(cat '$T/state/web/skip')\" = 1.3.0 && test \"\$(cat '$T/state/web/installed')\" = 1.2.3 && test ! -e '$T/state/web/maintenance'"
+# The page could not be put up, so a current_version() hook reads the release.
+sec_recipe; touch "$T/unhealthy"
+# shellcheck disable=SC2016  # written into the recipe literally
+echo 'layout_symlink_maintenance() { return 1; }; current_version() { cut -d" " -f2 "$TARGET/VERSION"; }' >> "$T/etc/apps.d/web.conf"
+sec_update || true; rm -f "$T/unhealthy"
+check "rollback with the failed release still live goes to 1.2.3 and skips 1.3.0 (#149)" \
+    bash -c "'$RR' rollback web >/dev/null 2>&1 && test \"\$(readlink '$T/www/demo')\" = '$T/www/demo-releases/1.2.3' && test \"\$(cat '$T/state/web/skip')\" = 1.3.0 && test \"\$(cat '$T/state/web/installed')\" = 1.2.3"
+sec_recipe; touch "$T/unhealthy"; sec_update || true; rm -f "$T/unhealthy"
+# shellcheck disable=SC2016  # written into the recipe literally
+echo 'on_rollback() { kill -TERM $$; sleep 0.1; }' >> "$T/etc/apps.d/web.conf"
+"$RR" rollback web >/dev/null 2>&1 || true
+sed -i '/^on_rollback/d' "$T/etc/apps.d/web.conf"
+check "an interrupted rollback from maintenance, run again, skips 1.3.0 (#150)" \
+    bash -c "test -s '$T/state/web/incomplete' && '$RR' rollback web >/dev/null 2>&1 && test \"\$(cat '$T/state/web/skip')\" = 1.3.0 && test ! -e '$T/state/web/incomplete' && test ! -e '$T/state/web/maintenance'"
 sec_recipe; touch "$T/unhealthy"; sec_update || true
 cp "$T/assets/demo-1.3.0.tar.gz" "$T/assets/demo-1.3.1.tar.gz"
 jq 'map(if .tag_name == "v1.3.0" then .body = "This is a security update." else . end) + [.[] | select(.tag_name == "v1.3.0") | .tag_name = "v1.3.1" | .body = "Bug fixes" | .assets |= map(.name |= sub("1.3.0"; "1.3.1") | .browser_download_url |= sub("1.3.0"; "1.3.1"))]' \
     "$T/releases.json" > "$T/releases-sec2.json"
 check "on the page, a newer non-security release that fails goes back to the page" \
     bash -c "! STUB_RELEASES='$T/releases-sec2.json' '$RR' update web 2>/dev/null; test \"\$(readlink '$T/www/demo')\" = '$T/www/demo-releases/.maintenance' && test \"\$(cat '$T/state/web/installed')\" = 1.2.3"
+sec_recipe; touch "$T/unhealthy"; sec_update || true; rm -f "$T/unhealthy"
+# shellcheck disable=SC2016  # written into the recipe literally
+echo 'post_flip() { kill -TERM $$; sleep 0.1; }' >> "$T/etc/apps.d/web.conf"
+STUB_RELEASES="$T/releases-sec2.json" "$RR" update web >/dev/null 2>&1 || true
+sed -i '/^post_flip/d' "$T/etc/apps.d/web.conf"
+check "maintenance for 1.3.0, the 1.3.1 retry interrupted, then rollback: 1.3.1 is skipped (#163)" \
+    bash -c "test -s '$T/state/web/incomplete' && '$RR' rollback web >/dev/null 2>&1 && test \"\$(cat '$T/state/web/skip')\" = 1.3.1 && test \"\$(cat '$T/state/web/installed')\" = 1.2.3 && test ! -e '$T/state/web/maintenance'"
+# The page cannot be put up and current_version() reads the live files (#153).
+# post_extract works only once per tree, like adminer's rename.
+live_failed() {
+    sec_recipe; touch "$T/unhealthy"
+    # shellcheck disable=SC2016  # written into the recipe literally
+    echo 'layout_symlink_maintenance() { return 1; }; current_version() { cut -d" " -f2 "$TARGET/VERSION"; }; post_extract() { mkdir "$RELEASE_DIR/once"; }' >> "$T/etc/apps.d/web.conf"
+    sec_update || true
+    : > "$T/log/systemctl"; touch "$T/www/demo-releases/1.3.0/hand-fix"
+}
+live_failed
+check "failed release still live: update retries it, exit 1, no ok (#153)" \
+    bash -c "$(declare -f sec_update); T='$T' RR='$RR'; ! sec_update && grep -q 'restart demo.service' '$T/log/systemctl' && grep -q '^failed 1.3.0 .*MAINTENANCE' '$T/state/web/last-result' && test \"\$(cat '$T/state/web/installed')\" = 1.2.3"
+rm -f "$T/unhealthy"
+check "  a retry that passes records 1.3.0, the live tree not restaged (#153)" \
+    bash -c "$(declare -f sec_update); T='$T' RR='$RR'; sec_update && test \"\$(cat '$T/state/web/installed')\" = 1.3.0 && test ! -e '$T/state/web/maintenance' && test -e '$T/www/demo-releases/1.3.0/hand-fix'"
+live_failed
+check "  with no release to retry, no ok while maintenance is set (#153)" \
+    bash -c "jq 'map(select(.tag_name != \"v1.3.0\" and .tag_name != \"v2.0.0\"))' '$T/releases.json' > '$T/releases-gone.json'; echo '1.2.4' > '$T/state/web/skip'; ! STUB_RELEASES='$T/releases-gone.json' '$RR' update web 2>/dev/null && ! grep -qx ok '$T/state/web/last-result'"
+sec_recipe; mkdir -p "$T/state/web"; echo 1.2.3 > "$T/state/web/unhealthy"; touch "$T/unhealthy"; sec_update || true; rm -f "$T/unhealthy"
+: > "$T/log/mail"; echo '1.2.4' > "$T/state/web/skip"
+check "an unhealthy mark under maintenance: the page's health is not credited to 1.2.3 (#157)" \
+    bash -c "! STUB_RELEASES='$T/releases-gone.json' '$RR' update web 2>/dev/null && test \"\$(cat '$T/state/web/unhealthy')\" = 1.2.3 && grep -q MAINTENANCE '$T/state/web/last-result' && ! grep -q 'healthy again' '$T/log/mail'"
+check "  a retry that passes clears it, with no 'healthy again' mail (#157)" \
+    bash -c "$(declare -f sec_update); T='$T' RR='$RR'; sec_update && test ! -e '$T/state/web/unhealthy' && ! grep -q 'healthy again' '$T/log/mail'"
+live_failed
+jq 'map(if .tag_name == "v1.3.1" then .body = "This is a security update." else . end)' \
+    "$T/releases-sec2.json" > "$T/releases-sec3.json"
+check "  a newer security release that fails keeps installed=1.2.3 (#153)" \
+    bash -c "! STUB_RELEASES='$T/releases-sec3.json' '$RR' update web 2>/dev/null; test \"\$(cat '$T/state/web/maintenance')\" = 1.3.1 && test \"\$(cat '$T/state/web/installed')\" = 1.2.3"
+sec_recipe; touch "$T/unhealthy"
+# shellcheck disable=SC2016  # written into the recipe literally
+echo 'current_version() { cut -d" " -f2 "$TARGET/VERSION"; }' >> "$T/etc/apps.d/web.conf"
+sec_update || true; rm -f "$T/unhealthy"
+check "page up, current_version() cannot read it: the retry still runs (#153)" \
+    bash -c "$(declare -f sec_update); T='$T' RR='$RR'; sec_update && test \"\$(cat '$T/state/web/installed')\" = 1.3.0"
 sec_recipe; touch "$T/unhealthy"
 check "a release without security notes still rolls back" \
     bash -c "! '$RR' update web 2>/dev/null && test \"\$(readlink '$T/www/demo')\" = '$T/www/demo-releases/1.2.3' && test ! -e '$T/state/web/maintenance'"
 sec_recipe; echo 'ON_SECURITY_FAILURE=rollback' >> "$T/etc/apps.d/web.conf"; touch "$T/unhealthy"
 check "ON_SECURITY_FAILURE=rollback: a security release rolls back as before" \
     bash -c "$(declare -f sec_update); T='$T' RR='$RR'; ! sec_update && test \"\$(readlink '$T/www/demo')\" = '$T/www/demo-releases/1.2.3' && test ! -e '$T/state/web/maintenance'"
+# The recipe is changed back to rollback while the page is up (#160).
+sec_recipe; touch "$T/unhealthy"; sec_update || true
+echo 'ON_SECURITY_FAILURE=rollback' >> "$T/etc/apps.d/web.conf"
+check "page up, then ON_SECURITY_FAILURE=rollback: a failed retry reverts and clears maintenance (#160)" \
+    bash -c "$(declare -f sec_update); T='$T' RR='$RR'; ! sec_update && test \"\$(readlink '$T/www/demo')\" = '$T/www/demo-releases/1.2.3' && test ! -e '$T/state/web/maintenance' && test \"\$(cat '$T/state/web/unhealthy')\" = 1.2.3"
+rm -f "$T/unhealthy"; echo '1.3.0' > "$T/state/web/skip"; : > "$T/log/mail"
+check "  so the unhealthy 1.2.3 is checked again (#160)" \
+    bash -c "jq 'map(select(.tag_name == \"v1.3.0\" or .tag_name == \"v1.2.3\"))' '$T/releases.json' > '$T/releases-skip.json'; STUB_RELEASES='$T/releases-skip.json' '$RR' update web 2>/dev/null && test ! -e '$T/state/web/unhealthy' && grep -q 'healthy again' '$T/log/mail'"
+sec_recipe; touch "$T/unhealthy"; sec_update || true; rm -f "$T/unhealthy"
+# post_flip fails the new release only: the revert is clean.
+echo 'ON_SECURITY_FAILURE=rollback; post_flip() { false; }' >> "$T/etc/apps.d/web.conf"
+sec_update || true
+sed -i '/^ON_SECURITY_FAILURE=rollback/s/=rollback/=maintenance/' "$T/etc/apps.d/web.conf"; : > "$T/log/mail"
+check "  set to maintenance again, the next failure mails MAINTENANCE again (#160)" \
+    bash -c "$(declare -f sec_update); T='$T' RR='$RR'; ! sec_update && grep -q 'MAINTENANCE: security release 1.3.0 failed' '$T/log/mail'"
+# A flip that changes TARGET and then reports "half-way" (2) (#166).
+half_flip() {
+    sec_recipe
+    # shellcheck disable=SC2016  # written into the recipe literally
+    echo 'layout_symlink_flip() { flip_symlink "$RELEASES_DIR/$VERSION"; return 2; }' >> "$T/etc/apps.d/web.conf"
+}
+half_flip
+check "a security release whose flip fails half-way: the page, not a revert (#166)" \
+    bash -c "$(declare -f sec_update); T='$T' RR='$RR'; ! sec_update && test \"\$(readlink '$T/www/demo')\" = '$T/www/demo-releases/.maintenance' && test \"\$(cat '$T/state/web/maintenance')\" = 1.3.0 && test \"\$(cat '$T/state/web/installed')\" = 1.2.3 && grep -q '^failed 1.3.0 (flip failed half-way): .*MAINTENANCE' '$T/state/web/last-result'"
+half_flip; echo 'ON_SECURITY_FAILURE=rollback' >> "$T/etc/apps.d/web.conf"
+check "  with ON_SECURITY_FAILURE=rollback it reverts (#166)" \
+    bash -c "$(declare -f sec_update); T='$T' RR='$RR'; ! sec_update && test \"\$(readlink '$T/www/demo')\" = '$T/www/demo-releases/1.2.3' && test ! -e '$T/state/web/maintenance' && grep -qx 'failed 1.3.0 (flip failed half-way), rolled back to 1.2.3' '$T/state/web/last-result'"
 sec_recipe; sed -i 's/^LAYOUT=symlink/LAYOUT=binary/' "$T/etc/apps.d/web.conf"
 check "ON_SECURITY_FAILURE=maintenance needs LAYOUT=symlink (exit 2)" test "$(rc_of "$RR" check web)" = 2
+check "  with that message" bash -c "'$RR' check web 2>&1 | grep -q 'web: ON_SECURITY_FAILURE=maintenance needs LAYOUT=symlink'"
 sec_recipe; echo 'ON_SECURITY_FAILURE=bogus' >> "$T/etc/apps.d/web.conf"
 check "ON_SECURITY_FAILURE=bogus: exit 2" test "$(rc_of "$RR" check web)" = 2
 sec_recipe; echo "SECURITY_REGEX='('" >> "$T/etc/apps.d/web.conf"

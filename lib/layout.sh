@@ -8,7 +8,8 @@
 #                   any quadlet changes, all rolled back together (CONTAINERS=())
 #
 # Each layout is an adapter in lib/layout-<name>.sh that defines
-# layout_<name>_<op> for every op below. Callers use: layout <op> [args]
+# layout_<name>_<op> for every op below (maintenance is optional).
+# Callers use: layout <op> [args]
 #
 #   validate        check the recipe for this layout; die 2 on errors
 #   needs_download  true if the release asset must be downloaded first
@@ -18,12 +19,17 @@
 #   stage           make VERSION ready to flip to; nothing live changes.
 #                   0 = staged, 1 = failed, 3 = VERSION is already live while
 #                   state names OLD_VERSION (sets RELEASE_DIR first; the
-#                   transaction records it with outcome_already_live)
+#                   transaction records it with outcome_already_live, or
+#                   retries it when it is the "maintenance" release)
 #   flip            make VERSION live. 0 = done, 1 = nothing changed,
-#                   2 = changed and could not be undone (caller rolls back)
+#                   2 = changed and could not be undone (caller handles it
+#                   like any failure after the flip)
 #   revert VER      make VER (already staged once) live again; same codes as
 #                   flip (2 is optional: an atomic revert never returns it)
 #   prune           drop old versions beyond KEEP
+#   maintenance     optional: make a "down for maintenance" page live;
+#                   0 = up, else it is not. Only an adapter that defines it
+#                   allows ON_SECURITY_FAILURE=maintenance (layout_supports)
 #   doctor          check this layout's paths with doctor_ok/doctor_note/doctor_bad
 #
 # Inputs are the recipe variables plus VERSION, OLD_VERSION, TAG, WORK,
@@ -39,7 +45,9 @@ RELEASE_DIR=""
 # shellcheck source=lib/layout-container.sh
 . "$LIB_DIR/layout-container.sh"
 
-layout_known() { declare -F "layout_${LAYOUT}_validate" >/dev/null; }
+# layout_supports OP: does LAYOUT's adapter define OP?
+layout_supports() { declare -F "layout_${LAYOUT}_$1" >/dev/null; }
+layout_known() { layout_supports validate; }
 
 layout() {
     local op="$1"; shift

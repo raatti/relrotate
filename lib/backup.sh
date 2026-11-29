@@ -11,7 +11,11 @@
 # made 0700) as NAME-<version>-<YYYYmmddHHMMSS>.<ext>, mode 0600; <version>
 # is OLD_VERSION with anything but letters, digits, . and _ turned into _,
 # so the shape is exact. It is written as .part and renamed only once
-# complete. The newest BACKUP_KEEP of that exact shape per NAME are kept.
+# complete. The first backup of an OLD_VERSION is plain; while that one is
+# there, further ones of the same version end in retry.<ext>: a retry's data
+# may already be the newer release's (#156, #162). The two sets are pruned
+# apart, each to the BACKUP_KEEP newest per NAME, by the stamp in the name.
+#
 # A helper that fails returns 1, which fails the hook, so the update stops
 # before anything changed.
 
@@ -24,25 +28,34 @@ backup_path() {
     [[ "$dir" != *"'"* ]] || { log err msg="BACKUP_DIR must not contain a quote" dir="$dir"; return 1; }
     # Backups hold the app's secrets: private even when the dir already existed.
     { mkdir -p -- "$dir" && chmod 0700 -- "$dir"; } || { log err msg="could not create BACKUP_DIR" dir="$dir"; return 1; }
-    local v="${OLD_VERSION:-unknown}" out
+    local v="${OLD_VERSION:-unknown}" ext="$2" out f
     v="${v//[^A-Za-z0-9._]/_}"
-    out="$dir/$1-$v-$(date +%Y%m%d%H%M%S).$2"
+    # A regex, not the glob alone: the glob also matches retry.<ext> files.
+    local first="^${1//./\\.}-${v//./\\.}-[0-9]{14}\\.${2//./\\.}\$"
+    for f in "$dir/$1-$v-"*".$2"; do
+        if [[ -f "$f" && "${f##*/}" =~ $first ]]; then ext="retry.$2"; break; fi
+    done
+    out="$dir/$1-$v-$(date +%Y%m%d%H%M%S).$ext"
     # One per second: never overwrite a backup taken in the same second.
-    while [[ -e "$out" ]]; do sleep 1; out="$dir/$1-$v-$(date +%Y%m%d%H%M%S).$2"; done
+    while [[ -e "$out" ]]; do sleep 1; out="$dir/$1-$v-$(date +%Y%m%d%H%M%S).$ext"; done
     printf '%s' "$out"
 }
 
-# backup_prune NAME EXT: keep the newest BACKUP_KEEP backups of NAME. Only
-# files of the exact shape count: NAME "db" never touches "db-old-..." files.
+# backup_prune NAME EXT: keep the newest BACKUP_KEEP backups of NAME, plain
+# and retry.EXT each. Only files of the exact shape count: NAME "db" never
+# touches "db-old-..." files. Newest by the stamp in the name: a copy or touch
+# changes the mtime (#167).
 backup_prune() {
-    local dir="${BACKUP_DIR:-$STATE_DIR/backups}" f n=0
-    # NAME and EXT with their dots escaped; the version part has no '-'.
-    local re="^${1//./\\.}-[A-Za-z0-9._]+-[0-9]{14}\\.${2//./\\.}\$"
-    while read -r f; do
-        [[ "${f##*/}" =~ $re ]] || continue
-        n=$((n + 1))
-        (( n <= BACKUP_KEEP )) || { rm -f -- "$f"; log info event=backup-pruned file="$f"; }
-    done < <(find "$dir" -maxdepth 1 -type f -name "$1-*.$2" -printf '%T@ %p\n' | sort -rn | cut -d' ' -f2-)
+    local dir="${BACKUP_DIR:-$STATE_DIR/backups}" ext f n re
+    for ext in "$2" "retry.$2"; do
+        # NAME and EXT with their dots escaped; the version part has no '-'.
+        re="^${1//./\\.}-[A-Za-z0-9._]+-([0-9]{14})\\.${ext//./\\.}\$"
+        n=0
+        while read -r f; do
+            n=$((n + 1))
+            (( n <= BACKUP_KEEP )) || { rm -f -- "$dir/$f"; log info event=backup-pruned file="$dir/$f"; }
+        done < <(find "$dir" -maxdepth 1 -type f -name "$1-*.$ext" -printf '%f\n' | sed -nE "s/$re/\\1 &/p" | sort -r | cut -d' ' -f2-)
+    done
 }
 
 backup_sqlite() {

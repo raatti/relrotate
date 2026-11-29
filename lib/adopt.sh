@@ -221,6 +221,16 @@ adopt_old_updaters() {
     fi
 }
 
+# adopt_history VERSION: host and state agree and nothing is marked, so a failed
+# last result is history. A function, so TXN_PHASE ends with it.
+adopt_history() {
+    local TXN_PHASE="done"   # as in adopt_record
+    state_on_disk "$1"
+    marks_clear history || exit 1
+    state_write last-result "adopted $1 ($(date -Is))" || exit 1
+    echo "$APP: the earlier failed result is replaced"
+}
+
 adopt_takeover() {
     APP="$1"
     valid_app_name "$APP" || die 2 "invalid app name: $APP"
@@ -271,17 +281,15 @@ EOF
         # A version read from the host does not vouch for files a partial
         # rollback may have mixed, or for a live version that fails its health
         # check: those marks stay, and only the explicit form clears them.
+        local page
         if state_has incomplete; then
             echo "$APP: updates are blocked by an incomplete rollback: relrotate rollback $APP, or once the files are checked: relrotate adopt $APP $ver"
-        elif state_has maintenance; then
-            echo "$APP: the maintenance page is up for $(state_get maintenance); the next update retries it, or: relrotate rollback $APP"
+        elif page="$(maint_active)"; then
+            echo "$APP: the maintenance page is up for $page; the next update retries it, or: relrotate rollback $APP"
         elif state_has unhealthy; then
             echo "$APP: $ver is marked unhealthy and checked again on every run; once it is fixed: relrotate adopt $APP $ver"
         elif [[ "$(state_get last-result)" == failed* ]]; then
-            # Host and state agree and nothing is marked: the failure is history.
-            state_clear failed-notified
-            state_set last-result "adopted $ver ($(date -Is))"
-            echo "$APP: the earlier failed result is replaced"
+            adopt_history "$ver"
         fi
     fi
 

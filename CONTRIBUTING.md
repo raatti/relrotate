@@ -27,8 +27,12 @@ anything a user would notice.
 - `lib/source.sh`: release sources (GitHub, Gitea/Forgejo/Codeberg).
 - `lib/verify.sh`: download and verification (`VERIFY=` methods).
 - `lib/layout.sh`: layout dispatch; each op calls `layout_<name>_<op>`.
+  `maintenance` is optional; `layout_supports` asks whether an adapter has it.
   Adapters: `lib/layout-binary.sh`, `lib/layout-symlink.sh`,
   `lib/layout-container.sh`.
+- `lib/marks.sh`: the failure marks (files in `lib/state.sh`), which event
+  clears which, the rollback target, and the `maint_*` questions asked while
+  the maintenance page is up.
 - `lib/transaction.sh`: the update and rollback transactions. Before the
   flip a failure changes nothing; after it, every failure reverts.
 - `tests/run.sh`: end-to-end tests. `examples/apps.d/`: example recipes.

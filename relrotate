@@ -36,7 +36,7 @@
 set -Eeuo pipefail
 shopt -s nullglob
 
-RELROTATE_VERSION="0.4.3"
+RELROTATE_VERSION="0.4.4"
 
 # Locations (overridable for tests and non-standard installs)
 LIB_DIR="${RELROTATE_LIB_DIR:-}"
@@ -65,8 +65,12 @@ STATE_ROOT="${RELROTATE_STATE_DIR:-/var/lib/relrotate}"
 . "$LIB_DIR/common.sh"
 # shellcheck source=lib/notify.sh
 . "$LIB_DIR/notify.sh"
+# shellcheck source=lib/spool.sh
+. "$LIB_DIR/spool.sh"
 # shellcheck source=lib/state.sh
 . "$LIB_DIR/state.sh"
+# shellcheck source=lib/marks.sh
+. "$LIB_DIR/marks.sh"
 # shellcheck source=lib/source.sh
 . "$LIB_DIR/source.sh"
 # shellcheck source=lib/verify.sh
@@ -117,8 +121,9 @@ load_recipe() {
     . "$recipe"
 
     STATE_DIR="$STATE_ROOT/$APP"
-    mkdir -p "$STATE_DIR"
-    chmod 0750 "$STATE_DIR"
+    mkdir -p "$STATE_DIR" || die 1 "$APP: cannot create the state directory $STATE_DIR"
+    # Not fatal: on a read-only filesystem the run must get far enough to alert.
+    chmod 0750 "$STATE_DIR" || log err msg="$APP: cannot set the mode of the state directory $STATE_DIR"
 
     [[ -n "$SOURCE" ]] || die 2 "$APP: SOURCE is not set"
     [[ -n "$LAYOUT" ]] || die 2 "$APP: LAYOUT is not set"
@@ -133,7 +138,7 @@ load_recipe() {
     layout_known || die 2 "$APP: LAYOUT must be symlink|binary|container"
     case "$ON_SECURITY_FAILURE" in
         rollback) ;;
-        maintenance) [[ "$LAYOUT" == symlink ]] || die 2 "$APP: ON_SECURITY_FAILURE=maintenance needs LAYOUT=symlink" ;;
+        maintenance) layout_supports maintenance || die 2 "$APP: ON_SECURITY_FAILURE=maintenance needs LAYOUT=symlink" ;;
         *) die 2 "$APP: ON_SECURITY_FAILURE must be rollback|maintenance" ;;
     esac
     jq -n --arg r "$SECURITY_REGEX" '"" | test($r)' >/dev/null 2>&1 || die 2 "$APP: SECURITY_REGEX is not a valid regex: $SECURITY_REGEX"
@@ -144,10 +149,13 @@ load_recipe() {
 
 # installed_version: print the installed version, cleaned (clean_version);
 # nothing when unknown. Returns 1 when current_version fails, 2 when what it
-# or the state says is not a version; both log why.
+# or the state says is not a version; both log why. While the maintenance
+# page is up, it is the recorded version (maint_recorded).
 installed_version() {
     local v
-    if declare -F current_version >/dev/null; then
+    if v="$(maint_recorded)"; then
+        :
+    elif declare -F current_version >/dev/null; then
         v="$(current_version 9>&-)" || { log err msg="current_version failed; cannot tell what is installed"; return 1; }
     elif state_has installed; then
         v="$(state_get installed)"
@@ -186,8 +194,9 @@ cmd_update() {
     OLD_VERSION="$cur"
     # A live version recorded as unhealthy is checked again first, so the
     # record follows what runs; while it fails, nothing records plain "ok".
+    # Not under maintenance (maint_blocks_ok).
     local still_unhealthy=0 recovered=0
-    if state_has unhealthy && (( ! DRY_RUN )); then
+    if state_has unhealthy && ! maint_blocks_ok && (( ! DRY_RUN )); then
         run_healthcheck
         # A plain statement, so a failed state write still stops the run.
         outcome_recheck "$cur"
@@ -202,7 +211,9 @@ cmd_update() {
     fetch_releases
     # A dry run only downloads and verifies: no state, no mail.
     if (( ! DRY_RUN )); then
-        state_set last-check "$(date -Is)"
+        # Bookkeeping on the check path: a failed write is logged and never
+        # stops the run before the update (#181).
+        state_write last-check "$(date -Is)" || true
         check_major_available "$cur"
     fi
 
@@ -210,13 +221,16 @@ cmd_update() {
     local cand="$CANDIDATE"
     if (( ! DRY_RUN )); then
         clear_stale_skip "$cand"
-        if [[ -n "$WAITING" ]]; then state_set waiting "$WAITING $(release_ripe_at "$WAITING")"
-        else state_clear waiting; fi
+        # Bookkeeping too: logged, the update goes on (#181).
+        if [[ -n "$WAITING" ]]; then state_write waiting "$WAITING $(release_ripe_at "$WAITING")"
+        else state_remove waiting; fi || true
     fi
     if [[ -z "$cand" ]]; then
         log info event=up-to-date version="$cur" policy="$POLICY"
         (( ! still_unhealthy )) || return 1   # keep the UNHEALTHY record
-        (( DRY_RUN || recovered )) || state_set last-result ok
+        (( DRY_RUN )) || ! maint_blocks_ok || return 1   # and the MAINTENANCE one
+        # Nothing to install: a lost "ok" is logged, the run succeeded (#181).
+        (( DRY_RUN || recovered )) || state_write last-result ok || true
         return 0
     fi
     VERSION="$cand"
@@ -227,27 +241,13 @@ cmd_update() {
 cmd_rollback() {
     load_recipe "$1"
     acquire_lock
-    local cur prev
+    local cur
     # Rollback is for a broken app: when current_version fails, use the recorded version.
     cur="$(installed_version)" || {
         log warning msg="installed version unreadable; using the recorded one"
         cur="$(clean_version "$(state_get installed)")" || cur=""
     }
-    # An incomplete revert is retried first, towards the version it was going to.
-    if ! prev="$(state_blocked)"; then
-        local mnt; mnt="$(state_get maintenance)"
-        if [[ -n "$mnt" ]]; then
-            # The maintenance page is up for a failed security release: back
-            # to the recorded version, which skips the release (#131).
-            [[ -n "$cur" ]] || die 1 "$APP: no installed version recorded"
-            VERSION="$mnt" OLD_VERSION="$cur"
-            transaction_rollback
-            return
-        fi
-        prev="$(state_get previous)"
-    fi
-    [[ -n "$prev" ]] || die 1 "$APP: no previous version recorded"
-    VERSION="$cur" OLD_VERSION="$prev"
+    rollback_target "$cur"
     transaction_rollback
 }
 
@@ -266,9 +266,11 @@ cmd_adopt() {
 # now, so a past failure is history: its markers go, and the last result
 # says what happened instead of the failure.
 adopt_record() {
-    state_set installed "$1"
-    state_clear incomplete unhealthy failed-notified maintenance
-    state_set last-result "adopted $1 by hand ($(date -Is))"
+    local TXN_PHASE="done"   # the admin changed the files: a lost record alerts
+    state_on_disk "$1"
+    state_write installed "$1" || exit 1
+    marks_clear adopted || exit 1
+    state_write last-result "adopted $1 by hand ($(date -Is))" || exit 1
     log info event=adopted version="$1"
 }
 
@@ -277,7 +279,7 @@ cmd_hold() {
     load_recipe "$1"
     acquire_lock
     local why="${2:-held by hand}"
-    state_set held "${why//$'\n'/ } (since $(date -Is))"
+    state_write held "${why//$'\n'/ } (since $(date -Is))" || exit 1
     log info event=hold reason="$why"
     echo "$APP: held; updates are skipped until: relrotate unhold $APP"
 }
@@ -286,7 +288,7 @@ cmd_unhold() {
     load_recipe "$1"
     acquire_lock
     state_has held || { echo "$APP: not held"; return 0; }
-    state_clear held
+    state_remove held || exit 1
     log info event=unhold
     echo "$APP: updates run again"
 }
@@ -298,7 +300,7 @@ cmd_unskip() {
     acquire_lock
     local v; v="$(state_get skip)"
     [[ -n "$v" ]] || { echo "$APP: nothing skipped"; return 0; }
-    state_clear skip
+    marks_clear unskip || exit 1
     log info event=unskipped version="$v"
     echo "$APP: $v is no longer skipped; the next update may install it"
 }
@@ -365,10 +367,12 @@ setup_self_update() {
 
 setup_notifications() {
     local conf="$CONF_DIR/relrotate.conf" a kind url f
-    if [[ -n "$MAIL_TO" ]] || (( ${#NOTIFY[@]} )); then
+    # the root default is not a choice anyone made: still ask
+    if { [[ -n "$MAIL_TO" ]] && (( ! MAIL_TO_DEFAULT )); } || (( ${#NOTIFY[@]} )); then
         echo "notifications are already set; edit $conf to change them"; return 0
     fi
     [[ -w "$conf" ]] || die 1 "cannot write $conf"
+    (( ! MAIL_TO_DEFAULT )) || echo "mail goes to the local root account by default; answer y to send it elsewhere (MAIL_TO=none in $conf turns mail off)"
     read -r -p "Email notifications? [y/N] " a || a=""
     if [[ "$a" == [yY]* ]]; then
         read -r -p "Send mail to: " a || a=""
@@ -486,8 +490,10 @@ doctor_global() {
     done
     echo "notifications:"
     if [[ -n "$MAIL_TO" ]]; then
-        if [[ -n "$SENDMAIL" && -x "$SENDMAIL" ]]; then doctor_ok "mail to $MAIL_TO via $SENDMAIL"
-        else doctor_bad "MAIL_TO is set but no sendmail found"; fi
+        local to="mail to $MAIL_TO"
+        (( ! MAIL_TO_DEFAULT )) || to+=" (default)"
+        if [[ -n "$SENDMAIL" && -x "$SENDMAIL" ]]; then doctor_ok "$to via $SENDMAIL"
+        else doctor_bad "$to: no sendmail found (MAIL_TO=none turns mail off)"; fi
     fi
     local d
     for d in "${NOTIFY[@]+"${NOTIFY[@]}"}"; do
@@ -495,7 +501,7 @@ doctor_global() {
         else doctor_bad "${d%%:*} destination file not readable: ${d#*:}"; fi
         doctor_perm "notify file" "${d#*:}" secret
     done
-    [[ -n "$MAIL_TO" ]] || (( ${#NOTIFY[@]} )) || doctor_note "no MAIL_TO or NOTIFY: results go to the journal only"
+    [[ -n "$MAIL_TO" ]] || (( ${#NOTIFY[@]} )) || doctor_note "MAIL_TO=none and no NOTIFY: results go to the journal only"
     [[ "$NOTIFY_POLICY" == each ]] || doctor_note "NOTIFY_POLICY=$NOTIFY_POLICY: enable relrotate-digest.timer, or queued events are never sent"
     return "$DOCTOR_RC"
 }
@@ -619,8 +625,9 @@ cmd_update_all() {
         # </dev/null: a hook reading stdin must not eat the app list
         "${BASH_SOURCE[0]}" update "$a" "${opts[@]+"${opts[@]}"}" </dev/null || rc=1
     done < <(list_apps)
-    # One summary for the whole run instead of one message per app.
-    if notify_digest_wanted && (( ! DRY_RUN )); then cmd_digest || true; fi
+    # One summary for the whole run instead of one message per app. A failed one
+    # fails the run; the apps' updates are done and recorded by then.
+    if notify_digest_wanted && (( ! DRY_RUN )); then cmd_digest || rc=1; fi
     return "$rc"
 }
 
