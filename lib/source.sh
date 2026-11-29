@@ -56,28 +56,13 @@ gitea_token_file() {
     printf '%s' "$GITEA_TOKEN_FILE"
 }
 
-# A failed release check is recorded in last-result (update only: check and
-# dry runs change no state) and mailed once, not on every timer run.
-# The "check-failed" marker, not last-result, says a failure episode is
-# already mailed: other results (a still-unhealthy recheck) may be written
-# in between without starting a new episode. A good check removes it.
-# A failed write must not cost the mail (#179). Without check-failed there is
-# no dedupe: every failing run mails until the state dir is writable again.
+# A failed release check: update only records and mails it (outcome_check_failed,
+# lib/outcome.sh); check and dry runs change no state. Exits.
 fetch_fail() {
-    local reason="$1" first=0 lost="" next="does not mail again until a check succeeds"
+    local reason="$1"
     log err msg="$APP: $reason"
     if [[ "${RECORD_FETCH_FAILURE:-0}" == 1 ]]; then
-        state_has check-failed || first=1
-        if ! state_write check-failed "$reason"; then
-            lost=" check-failed"
-            next="mails on every failing run until it can write check-failed"
-        fi
-        if ! state_write last-result "check failed: $reason"; then
-            lost+=" last-result"
-        fi
-        [[ -z "$lost" ]] || lost=" Could not write$lost in $STATE_DIR (full or read-only filesystem?)."
-        (( ! first )) || notify "release check failed" \
-            "relrotate could not check $APP for new releases: $reason. It retries on every timer run and $next.$lost"
+        outcome_check_failed "$reason"
     fi
     exit 1
 }
@@ -254,10 +239,7 @@ check_major_available() {
     local seen
     seen="$(state_get notified)"
     [[ "$seen" == "$newest" ]] && return 0
-    log info event=out-of-policy-release version="$newest" installed="$cur" policy="$POLICY"
-    notify "$newest available (outside policy=$POLICY)" \
-        "$APP $newest is out; $cur is installed. relrotate will not install it because POLICY=$POLICY. Read the release notes, then upgrade by hand or raise POLICY in $CONF_DIR/apps.d/$APP.conf." info
-    state_write notified "$newest" || true   # logged; at worst the mail repeats (#181)
+    outcome_major_available "$cur" "$newest"
 }
 
 # asset_field NAME FIELD  (url | digest) for the release being installed.

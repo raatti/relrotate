@@ -10,7 +10,7 @@
 # the flip, every failure reverts. A revert carries on past a failing
 # on_rollback hook, restart or health check and reports all of them.
 # The transactions run the steps; lib/outcome.sh decides what to record and
-# who to tell. The failure marks, and which event clears them: lib/marks.sh.
+# who to tell, the success and the interruptions (on_signal) included. The failure marks, and which event clears them: lib/marks.sh.
 
 # revert_to VER: make VER live, then hook, restart, health check.
 # layout revert returns 0 done, 1 nothing changed, 2 changed but incomplete.
@@ -105,18 +105,8 @@ on_signal() {
     log err event=interrupted signal="$sig" from="${OLD_VERSION:-?}" to="${VERSION:-?}" phase="$TXN_PHASE"
     (( ! DRY_RUN )) || exit "$rc"
     case "$TXN_PHASE" in
-        switched)
-            # A failed write is logged and alerted once, and ends the recording.
-            # Chained: errexit is on or off here, as it was where the signal hit.
-            state_on_disk "${VERSION:-unknown} or a mix of it with $OLD_VERSION"
-            block_updates \
-                && commit_result "interrupted while switching between $OLD_VERSION and $VERSION; updates blocked until: relrotate rollback $APP" \
-                && notify "INTERRUPTED while switching to $VERSION" \
-                    "relrotate was stopped while switching $APP between $OLD_VERSION and $VERSION, after files started to change. Updates are blocked. Run: relrotate rollback $APP (it reverts to $OLD_VERSION), or relrotate adopt $APP <version> if you fixed it by hand." ;;
-        pre) state_on_disk "${OLD_VERSION:-?}"
-            commit_result "interrupted before install of ${VERSION:-?}, nothing changed" \
-            && notify_once interrupted "INTERRUPTED before install of ${VERSION:-?}" \
-                "relrotate was stopped while updating $APP to ${VERSION:-?}, before anything changed; ${OLD_VERSION:-?} is still running. It will retry on the next timer run and does not alert again for the same interruption." ;;
+        switched) outcome_interrupted_switched ;;
+        pre) outcome_interrupted_pre ;;
     esac
     exit "$rc"
 }
@@ -172,15 +162,7 @@ transaction_apply() {
     run_healthcheck
     (( HEALTHY )) || { fail_after_flip "health check failed"; return 1; }
 
-    state_on_disk "$VERSION"
-    state_write previous "$OLD_VERSION" || return 1
-    state_write installed "$VERSION" || return 1
-    marks_clear updated || return 1
-    commit_result "updated $OLD_VERSION -> $VERSION" || return 1
-    layout prune
-    log info event=updated from="$OLD_VERSION" to="$VERSION"
-    notify "updated $OLD_VERSION -> $VERSION" \
-        "relrotate updated $APP on $(host_name) from $OLD_VERSION to $VERSION (policy=$POLICY, layout=$LAYOUT)." info
+    outcome_updated
 }
 
 # Manual rollback from VERSION (installed) to OLD_VERSION (previous).

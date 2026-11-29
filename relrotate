@@ -36,7 +36,7 @@
 set -Eeuo pipefail
 shopt -s nullglob
 
-RELROTATE_VERSION="0.4.4"
+RELROTATE_VERSION="0.4.5"
 
 # Locations (overridable for tests and non-standard installs)
 LIB_DIR="${RELROTATE_LIB_DIR:-}"
@@ -77,6 +77,8 @@ STATE_ROOT="${RELROTATE_STATE_DIR:-/var/lib/relrotate}"
 . "$LIB_DIR/verify.sh"
 # shellcheck source=lib/layout.sh
 . "$LIB_DIR/layout.sh"
+# shellcheck source=lib/recipe.sh
+. "$LIB_DIR/recipe.sh"
 # shellcheck source=lib/outcome.sh
 . "$LIB_DIR/outcome.sh"
 # shellcheck source=lib/transaction.sh
@@ -88,82 +90,6 @@ STATE_ROOT="${RELROTATE_STATE_DIR:-/var/lib/relrotate}"
 
 usage() {
     sed -n '2,/^$/{s/^# \{0,1\}//;p}' "${BASH_SOURCE[0]}"
-}
-
-# ---------------------------------------------------------------- recipe ---
-
-# Must not start with a dot: "." and ".." would make STATE_DIR the parent.
-valid_app_name() { [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; }
-
-load_recipe() {
-    APP="$1"
-    valid_app_name "$APP" || die 2 "invalid app name: $APP"
-    local recipe="$CONF_DIR/apps.d/$APP.conf"
-    [[ -r "$recipe" ]] || die 2 "no recipe: $recipe"
-
-    # Defaults a recipe may override. Layout-specific ones (QUADLET, CONTAINERS,
-    # LINKS, ...) stay here: the layout is only known after the recipe is
-    # sourced, and a recipe may append to them (LINKS+=(...)) or its hooks read
-    # them under set -u whatever the layout.
-    SOURCE="" TAG_PREFIX="v" VERSION_REGEX="" ALLOW_PRERELEASE="no"
-    ASSET="" VERIFY="" CHECKSUM_ASSET="" GPG_SIG_ASSET="" GPG_KEYRING=""
-    POLICY="minor" MAJOR_ACTION="mail"
-    LAYOUT="" TARGET="" RELEASES_DIR="" STRIP_COMPONENTS="" EXTRACT="auto"
-    ARCHIVE_MEMBER="" OWNER="" MODE="0755" KEEP="3"
-    QUADLET="" QUADLET_USER="" IMAGE="" CONTAINERS=() PIN_DIGEST="no" CHECKSUM_SIG_ASSET=""
-    BACKUP_DIR="" BACKUP_KEEP="5"
-    SERVICE="" RESTART="yes" HEALTH_URL="" HEALTH_RETRIES="5" HEALTH_DELAY="3"
-    ON_SECURITY_FAILURE="rollback" SECURITY_REGEX='(?i)\bsecurity\b|CVE-[0-9]{4}-[0-9]+'
-    LINKS=() COPY=()
-    unset -f pre_update post_extract post_flip healthcheck on_rollback current_version 2>/dev/null || true
-
-    # shellcheck disable=SC1090
-    . "$recipe"
-
-    STATE_DIR="$STATE_ROOT/$APP"
-    mkdir -p "$STATE_DIR" || die 1 "$APP: cannot create the state directory $STATE_DIR"
-    # Not fatal: on a read-only filesystem the run must get far enough to alert.
-    chmod 0750 "$STATE_DIR" || log err msg="$APP: cannot set the mode of the state directory $STATE_DIR"
-
-    [[ -n "$SOURCE" ]] || die 2 "$APP: SOURCE is not set"
-    [[ -n "$LAYOUT" ]] || die 2 "$APP: LAYOUT is not set"
-    case "$POLICY" in patch|minor|major) ;; *) die 2 "$APP: POLICY must be patch|minor|major" ;; esac
-    [[ "$HEALTH_RETRIES" =~ ^[1-9][0-9]*$ ]] || die 2 "$APP: HEALTH_RETRIES must be a whole number, 1 or more"
-    [[ "$HEALTH_DELAY" =~ ^[0-9]+(\.[0-9]+)?[smhd]?$ ]] || die 2 "$APP: HEALTH_DELAY must be a sleep duration (5, 2.5, 30s, 1m)"
-    [[ "$KEEP" =~ ^[1-9][0-9]*$ ]] || die 2 "$APP: KEEP must be a whole number, 1 or more"
-    [[ "$MIN_AGE_DAYS" =~ ^(0|[1-9][0-9]*)$ ]] || die 2 "$APP: MIN_AGE_DAYS must be a whole number of days"
-    case "$PIN_DIGEST" in yes|no) ;; *) die 2 "$APP: PIN_DIGEST must be yes or no" ;; esac
-    [[ "$BACKUP_KEEP" =~ ^[1-9][0-9]*$ ]] || die 2 "$APP: BACKUP_KEEP must be a whole number, 1 or more"
-    [[ -z "$BACKUP_DIR" || "$BACKUP_DIR" == /* ]] || die 2 "$APP: BACKUP_DIR must be an absolute path"
-    layout_known || die 2 "$APP: LAYOUT must be symlink|binary|container"
-    case "$ON_SECURITY_FAILURE" in
-        rollback) ;;
-        maintenance) layout_supports maintenance || die 2 "$APP: ON_SECURITY_FAILURE=maintenance needs LAYOUT=symlink" ;;
-        *) die 2 "$APP: ON_SECURITY_FAILURE must be rollback|maintenance" ;;
-    esac
-    jq -n --arg r "$SECURITY_REGEX" '"" | test($r)' >/dev/null 2>&1 || die 2 "$APP: SECURITY_REGEX is not a valid regex: $SECURITY_REGEX"
-    layout validate
-    ARCH="$(detect_arch)"
-    return 0
-}
-
-# installed_version: print the installed version, cleaned (clean_version);
-# nothing when unknown. Returns 1 when current_version fails, 2 when what it
-# or the state says is not a version; both log why. While the maintenance
-# page is up, it is the recorded version (maint_recorded).
-installed_version() {
-    local v
-    if v="$(maint_recorded)"; then
-        :
-    elif declare -F current_version >/dev/null; then
-        v="$(current_version 9>&-)" || { log err msg="current_version failed; cannot tell what is installed"; return 1; }
-    elif state_has installed; then
-        v="$(state_get installed)"
-    else
-        v="$(layout detect || true)"
-    fi
-    [[ -n "${v//[[:space:]]/}" ]] || return 0
-    clean_version "$v" || { log err msg="installed version is not a version: $v"; return 2; }
 }
 
 # --------------------------------------------------------------- commands ---
@@ -183,14 +109,16 @@ cmd_check() {
 cmd_update() {
     load_recipe "$1"
     acquire_lock
-    local cur; cur="$(installed_version)" || exit $?
-    if [[ -z "$cur" ]]; then
-        die 2 "$APP: installed version unknown; run: relrotate adopt $APP <version>"
-    fi
-    local blocked
-    if blocked="$(state_blocked)"; then
-        die 1 "$APP: a rollback to $blocked is incomplete; updates are blocked. Fix the cause and run: relrotate rollback $APP"
-    fi
+    local rc=0
+    recipe_update_blocker || rc=$?
+    case "$RECIPE_VERSION_STATE" in
+        ok) ;;
+        unknown) die 2 "$APP: installed version unknown; run: relrotate adopt $APP <version>" ;;
+        *) exit "$rc" ;;   # installed_version has logged why
+    esac
+    [[ -z "$RECIPE_BLOCKED" ]] \
+        || die 1 "$APP: a rollback to $RECIPE_BLOCKED is incomplete; updates are blocked. Fix the cause and run: relrotate rollback $APP"
+    local cur="$RECIPE_CUR"
     OLD_VERSION="$cur"
     # A live version recorded as unhealthy is checked again first, so the
     # record follows what runs; while it fails, nothing records plain "ok".
@@ -229,8 +157,7 @@ cmd_update() {
         log info event=up-to-date version="$cur" policy="$POLICY"
         (( ! still_unhealthy )) || return 1   # keep the UNHEALTHY record
         (( DRY_RUN )) || ! maint_blocks_ok || return 1   # and the MAINTENANCE one
-        # Nothing to install: a lost "ok" is logged, the run succeeded (#181).
-        (( DRY_RUN || recovered )) || state_write last-result ok || true
+        (( DRY_RUN || recovered )) || outcome_up_to_date
         return 0
     fi
     VERSION="$cand"
@@ -256,22 +183,11 @@ cmd_adopt() {
     acquire_lock
     local ver="${2:-}"
     [[ -n "$ver" ]] || die 2 "usage: relrotate adopt <app> <version>"
+    # shellcheck disable=SC2031  # recipe_probe loads in a subshell; load_recipe above set it here
     ver="${ver#"$TAG_PREFIX"}"
     ver="$(clean_version "$ver")" || die 2 "$APP: not a version: $2"
-    adopt_record "$ver"
+    outcome_adopted "$ver"
     echo "$APP: recorded installed version $ver"
-}
-
-# adopt_record VERSION: both adopt forms. The admin vouches for the files
-# now, so a past failure is history: its markers go, and the last result
-# says what happened instead of the failure.
-adopt_record() {
-    local TXN_PHASE="done"   # the admin changed the files: a lost record alerts
-    state_on_disk "$1"
-    state_write installed "$1" || exit 1
-    marks_clear adopted || exit 1
-    state_write last-result "adopted $1 by hand ($(date -Is))" || exit 1
-    log info event=adopted version="$1"
 }
 
 # hold APP [REASON]: no updates until unhold. Rollback and adopt still work.
@@ -502,17 +418,18 @@ doctor_global() {
         doctor_perm "notify file" "${d#*:}" secret
     done
     [[ -n "$MAIL_TO" ]] || (( ${#NOTIFY[@]} )) || doctor_note "MAIL_TO=none and no NOTIFY: results go to the journal only"
-    [[ "$NOTIFY_POLICY" == each ]] || doctor_note "NOTIFY_POLICY=$NOTIFY_POLICY: enable relrotate-digest.timer, or queued events are never sent"
+    ! notify_digest_wanted || doctor_note "NOTIFY_POLICY=$NOTIFY_POLICY: enable relrotate-digest.timer, or queued events are never sent"
+    ! spool_waiting || doctor_note "events are waiting for a summary in $(spool_file) or $(spool_batch) (any NOTIFY_POLICY): update-all or relrotate digest sends them"
     return "$DOCTOR_RC"
 }
 
 doctor_app() {
     DOCTOR_RC=0
     local err
-    # Twice on purpose: the subshell turns a die/exit in load_recipe into a
+    # Twice on purpose: the probe turns a die/exit in load_recipe into a
     # finding; the second call (cheap, no network) sets the variables here.
-    if ! err="$( (load_recipe "$1") 2>&1 >/dev/null)"; then
-        doctor_bad "recipe does not load: ${err##*msg=}"; exit 1
+    if ! err="$(recipe_probe "$1")"; then
+        doctor_bad "recipe does not load: $err"; exit 1
     fi
     load_recipe "$1"
     doctor_ok "recipe loads (layout=$LAYOUT, policy=$POLICY)"
@@ -521,14 +438,15 @@ doctor_app() {
     for t in "$GITHUB_TOKEN_FILE" "$GITEA_TOKEN_FILE"; do
         [[ -z "$t" || " $DOCTOR_TOKENS " == *" $t "* ]] || doctor_perm "token file" "$t" secret
     done
-    local cur rc=0
-    cur="$(installed_version)" || rc=$?
-    if (( rc == 1 )); then doctor_bad "current_version failed; cannot tell what is installed"; cur=""
-    elif (( rc )); then doctor_bad "installed version is not a version (see the log line above)"; cur=""
-    elif [[ -n "$cur" ]]; then doctor_ok "installed version $cur"
-    else doctor_bad "installed version unknown; run: relrotate adopt $APP <version>"; fi
-    local blocked
-    ! blocked="$(state_blocked)" || doctor_bad "updates blocked: rollback to $blocked incomplete"
+    recipe_update_blocker || true
+    local cur="$RECIPE_CUR"
+    case "$RECIPE_VERSION_STATE" in
+        unreadable) doctor_bad "current_version failed; cannot tell what is installed" ;;
+        invalid) doctor_bad "installed version is not a version (see the log line above)" ;;
+        unknown) doctor_bad "installed version unknown; run: relrotate adopt $APP <version>" ;;
+        *) doctor_ok "installed version $cur" ;;
+    esac
+    [[ -z "$RECIPE_BLOCKED" ]] || doctor_bad "updates blocked: rollback to $RECIPE_BLOCKED incomplete"
     ! state_has unhealthy || doctor_bad "$(state_get unhealthy) recorded as unhealthy"
     ! state_has held || doctor_note "held: $(state_get held)"
     doctor_paths
@@ -536,6 +454,7 @@ doctor_app() {
     # fetch_releases exits on failure: run it in a subshell, keep its result
     # and its stderr (the reason, last line on failure), so one request serves both.
     local out
+    # shellcheck disable=SC2031  # recipe_probe loads in a subshell; load_recipe above set it here
     doctor_note "asking $SOURCE for releases"
     if out="$(fetch_releases 2>&1; printf '\n@@%s' "$RELEASES")"; then
         RELEASES="${out##*$'\n'@@}"
@@ -568,7 +487,6 @@ doctor_release() {
             api-digest)
                 if [[ "$(asset_field "$name" digest)" == sha256:* ]]; then doctor_ok "API digest for $name"
                 else doctor_bad "release API gives no sha256 digest for $name"; fi ;;
-            checksums-file) [[ -n "$CHECKSUM_ASSET" ]] || doctor_bad "VERIFY=checksums-file needs CHECKSUM_ASSET" ;;
             none) doctor_note "VERIFY=none: downloads are not verified" ;;
         esac
         while IFS= read -r f; do doctor_asset "$f"; done < <(verify_needs "$name" "$m")
@@ -581,9 +499,9 @@ doctor_asset() {
 }
 doctor_gpg() {
     command -v gpgv >/dev/null 2>&1 || doctor_bad "gpgv is not installed"
-    if [[ "$GPG_KEYRING" == /* && -r "$GPG_KEYRING" ]]; then doctor_ok "keyring $GPG_KEYRING"
-    else doctor_bad "GPG_KEYRING must be an absolute path to a readable file: '$GPG_KEYRING'"; fi
-    [[ "$GPG_KEYRING" != /* ]] || doctor_perm keyring "$GPG_KEYRING"
+    if [[ -r "$GPG_KEYRING" ]]; then doctor_ok "keyring $GPG_KEYRING"
+    else doctor_bad "GPG_KEYRING must be a readable file: '$GPG_KEYRING'"; fi
+    doctor_perm keyring "$GPG_KEYRING"
 }
 
 # Hooks that call a backup helper need its tool.
@@ -627,7 +545,8 @@ cmd_update_all() {
     done < <(list_apps)
     # One summary for the whole run instead of one message per app. A failed one
     # fails the run; the apps' updates are done and recorded by then.
-    if notify_digest_wanted && (( ! DRY_RUN )); then cmd_digest || rc=1; fi
+    # Events queued under an earlier NOTIFY_POLICY are still sent after it is back to each.
+    if (( ! DRY_RUN )) && notify_digest_due; then cmd_digest || rc=1; fi
     return "$rc"
 }
 

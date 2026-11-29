@@ -87,9 +87,7 @@ acquire_lock() {
     # bash's own error line stays: it says why (read-only, permission, full).
     if ! exec 9>"$STATE_DIR/lock"; then
         log err msg="$APP: cannot open the lock file $STATE_DIR/lock; nothing was done"
-        # No dedupe: its marker could not be trusted to be written or cleared here.
-        (( DRY_RUN )) || notify "cannot open the lock file, nothing done" \
-            "relrotate could not open $STATE_DIR/lock for $APP (full or read-only filesystem, or no permission?). Nothing was done. Every run mails this until the lock file can be opened."
+        (( DRY_RUN )) || outcome_lock_failed
         exit 1
     fi
     flock -n 9 || die 1 "$APP: another relrotate run holds the lock"

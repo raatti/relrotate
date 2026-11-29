@@ -4,7 +4,7 @@
 #
 # VERIFY=api-digest      sha256 digest from the release API (GitHub)
 # VERIFY=sha256-sidecar  separate <asset>.sha256 file (CHECKSUM_ASSET to override)
-# VERIFY=checksums-file  one SHA256SUMS / checksums.txt for all assets (CHECKSUM_ASSET);
+# VERIFY=checksums-file  one SHA256SUMS / checksums.txt for all assets (CHECKSUM_ASSET, required);
 #                        with CHECKSUM_SIG_ASSET, that file's detached signature
 #                        is checked against GPG_KEYRING first
 # VERIFY=gpg             detached signature (GPG_SIG_ASSET, GPG_KEYRING)
@@ -19,7 +19,10 @@ DOWNLOAD=""
 VERIFY_METHODS="api-digest sha256-sidecar checksums-file gpg none"
 verify_known() { [[ -n "$1" && "$1" != *" "* && " $VERIFY_METHODS " == *" $1 "* ]]; }
 
-# verify_validate: die 2 unless VERIFY is a non-empty list of known methods.
+# verify_validate: die 2 unless VERIFY is a non-empty list of known methods
+# and checksums-file has its CHECKSUM_ASSET (it has no default). A signature
+# check (gpg, or checksums-file with CHECKSUM_SIG_ASSET) needs GPG_KEYRING as an
+# absolute path; whether the file is readable is machine state, left to the run.
 # For the layouts that download.
 verify_validate() {
     local m
@@ -27,6 +30,10 @@ verify_validate() {
     for m in $VERIFY; do
         verify_known "$m" || die 2 "$APP: unknown VERIFY method: $m"
     done
+    [[ " $VERIFY " != *" checksums-file "* || -n "$CHECKSUM_ASSET" ]] || die 2 "$APP: VERIFY=checksums-file needs CHECKSUM_ASSET"
+    if [[ " $VERIFY " == *" gpg "* || ( " $VERIFY " == *" checksums-file "* && -n "$CHECKSUM_SIG_ASSET" ) ]]; then
+        [[ "$GPG_KEYRING" == /* ]] || die 2 "$APP: a gpg signature check needs GPG_KEYRING as an absolute path"
+    fi
 }
 
 # verify_needs NAME METHOD: the extra assets METHOD fetches for asset NAME, one

@@ -3,15 +3,28 @@
 # relrotate: what a finished transaction records, and who is told.
 #
 #   outcome_nothing_changed REASON   a failure before the flip
+#   pre_install_serving REASON       what serves then (OLD_VERSION or the maintenance page)
 #   outcome_already_live             stage found VERSION live, state behind
 #   outcome_update_reverted REASON   after revert_to, for a failed update
 #   outcome_rollback                 after revert_to, for relrotate rollback
 #   outcome_recheck                  the unhealthy-version recheck in update
+#   outcome_updated                  success: the update is live and healthy
+#   outcome_interrupted_switched     TERM/INT after files started to change
+#   outcome_interrupted_pre          TERM/INT before anything changed
+#   outcome_check_failed REASON      the release check failed (fetch_fail)
+#   outcome_major_available CUR NEW  a release outside POLICY exists (mail once)
+#   alert_once MARKER MODE KEY SUBJECT BODY [level]   the one "mail once" rule, below
+#   outcome_up_to_date               nothing to install: record "ok"
+#   outcome_adopted VER              adopt: the admin vouches for VER
+#   outcome_adopt_history VER        adopt: the host agrees, a failed result is history
+#   outcome_lock_failed              the lock file cannot be opened
 #   set_health VER                   mark VER unhealthy, or clear the mark
 #
 # A transaction only runs its steps; the markers (state.sh, marks.sh), the last-result
 # text (commit_result) and the alert (notify) are decided here, from what
 # revert_to hands over: REVERT_CASE and REVERT_PROBLEMS (lib/transaction.sh).
+# Every record or alert about a run is a function here, called from where the
+# run ends: on_signal only switches on the phase and exits.
 # Needs commit_result, notify and log; the caller sets VERSION, OLD_VERSION, APP.
 # A new kind of outcome (say "already live") is one more function here.
 #
@@ -19,12 +32,24 @@
 #
 #   state_write NAME VALUE   state_set under the policy below
 #   state_remove NAME...     state_clear under the same policy
-#   state_on_disk TEXT       what is on disk now, for the alert
+#
+# What is on disk, for the alert of a failed write, is STATE_ON_DISK: a local of
+# the outcome function, set wherever the files change and before the writes it
+# describes. state_failed reads it from the calling outcome; there is no global.
 #
 # Two writes call state_set directly, on purpose: commit_result (last-result,
 # lib/transaction.sh), which moves TXN_PHASE to "done" before the policy runs,
-# and notify_once (failed-notified), which says a lost write in the alert it was
+# and alert_once (the dedupe marker), which says a lost write in the alert it was
 # about to send instead of sending a second one.
+#
+# "Alert once" is alert_once, for every marker that stops a repeat mail. The
+# marker is written first, then the alert goes out; a lost write is logged and
+# the alert says it will repeat. The marker file names are state interface:
+#   failed-notified  key "VERSION REASON [STEP]"    notify_once; shared with MAINTENANCE (#226)
+#   check-failed     episode: any value will do     outcome_check_failed; a good check removes it
+#   notified         key: the newest version        outcome_major_available
+# A new marker copies one of these two modes: "key" mails when the marker differs
+# from KEY, "episode" mails when the marker is absent and refreshes it to KEY.
 #
 # The policy for a failed write comes from TXN_PHASE (lib/transaction.sh), not
 # from the call site. "pre" or unset, nothing changed yet: log it. "switched" or
@@ -43,8 +68,6 @@ set_health() {
     fi
 }
 
-# Set it wherever what is on disk changes, before the writes it describes.
-state_on_disk() { STATE_ON_DISK="$1"; }
 
 state_write() { state_set "$1" "$2" || state_failed write "$1" "$2"; }
 
@@ -78,44 +101,74 @@ state_failed() {
     return 1
 }
 
+# alert_once MARKER MODE KEY SUBJECT BODY [LEVEL]: mail once. MODE "key": only when
+# MARKER differs from KEY (a changed key is a new episode). MODE "episode": only
+# when MARKER is absent; it is rewritten with KEY on every call (status shows the
+# latest KEY). The marker is written before the alert, so that a failed write is
+# said in the alert (#211): raw state_set, since a lost dedupe marker is only
+# logged and told here, never a second alert. Always returns 0.
+alert_once() {
+    local marker="$1" mode="$2" key="$3" fresh=1 repeats=""
+    if [[ "$mode" == episode ]]; then
+        ! state_has "$marker" || fresh=0
+    else
+        [[ "$(state_get "$marker")" != "$key" ]] || return 0
+    fi
+    if ! state_set "$marker" "$key"; then
+        log err event=state-write-failed marker="$marker"
+        repeats=" Correction: relrotate could not record that it sent this alert, so it repeats on every run until $STATE_DIR/$marker can be written."
+    fi
+    (( fresh )) || return 0
+    notify "$4" "$5$repeats" "${6:-alert}"
+}
+
 # notify_once REASON SUBJECT BODY: a failure before the flip alerts once per
 # version and reason (REASON is the same on every run: no time, no temporary
-# path), like fetch_fail with check-failed. The "failed-notified" marker holds
-# "VERSION REASON [STEP]" (STEP: what download_and_verify was doing, so a
-# checksum mismatch is not hidden by an earlier download failure); a success clears it. Always returns 0.
-# Written before the alert: a failed write must be said in it (#211). Raw
-# state_set: it runs after the outcome is recorded (phase done), but a lost
-# dedupe key is only logged and said in this alert, never a second one.
+# path). The "failed-notified" marker holds "VERSION REASON [STEP]" (STEP: what
+# download_and_verify was doing, so a checksum mismatch is not hidden by an
+# earlier download failure); a success clears it.
 notify_once() {
-    local key="${VERSION:-?} $1${FAIL_STEP:+ $FAIL_STEP}" repeats=""
-    [[ "$(state_get failed-notified)" != "$key" ]] || return 0
-    if ! state_set failed-notified "$key"; then
-        log err event=state-write-failed marker=failed-notified
-        repeats=" Correction: relrotate could not record that it sent this alert, so it repeats on every run until $STATE_DIR/failed-notified can be written."
+    alert_once failed-notified key "${VERSION:-?} $1${FAIL_STEP:+ $FAIL_STEP}" "$2" "$3"
+}
+
+# pre_install_serving REASON: before the flip nothing changed, so what serves is
+# OLD_VERSION, or the maintenance page while it is up (OLD_VERSION is then only
+# the recorded version, #226). Sets STATE_ON_DISK, SERVING and NOTE (locals of
+# the caller) for the outcome's text, and NOTIFY_KEY, the reason for notify_once. Under the page that
+# is "maintenance" with no step: the key "VERSION maintenance" is the one the
+# MAINTENANCE alert wrote, so it is not sent again and the two alerts never alternate.
+pre_install_serving() {
+    NOTE="" NOTIFY_KEY="$1" SERVING="${OLD_VERSION:-?} is still running"
+    if maint_active >/dev/null; then
+        NOTE="; the MAINTENANCE page is still up" NOTIFY_KEY=maintenance FAIL_STEP=""
+        SERVING="the maintenance page is still what is serving"
+        STATE_ON_DISK="the maintenance page"
+    else
+        STATE_ON_DISK="${OLD_VERSION:-?}"
     fi
-    notify "$2" "$3$repeats"
 }
 
 # Failure before the flip: nothing changed. The caller exits.
 outcome_nothing_changed() {
-    local reason="$1"
-    state_on_disk "$OLD_VERSION"
-    commit_result "failed ${VERSION:-?} ($reason), nothing changed" || return 0
-    notify_once "$reason" "update to ${VERSION:-?} failed before install" \
-        "relrotate could not update $APP to ${VERSION:-?}: $reason. Nothing was changed; $OLD_VERSION is still running. It will retry on the next timer run and does not alert again for the same failure."
+    local reason="$1" NOTE NOTIFY_KEY SERVING STATE_ON_DISK
+    pre_install_serving "$reason"
+    commit_result "failed ${VERSION:-?} ($reason), nothing changed$NOTE" || return 0
+    notify_once "$NOTIFY_KEY" "update to ${VERSION:-?} failed before install" \
+        "relrotate could not update $APP to ${VERSION:-?}: $reason. Nothing was changed; $SERVING. It will retry on the next timer run and does not alert again for the same failure."
 }
 
 # layout stage returned 3: VERSION is live but state names OLD_VERSION, and
 # RELEASE_DIR is where it lives. Nothing was changed. The caller exits.
 outcome_already_live() {
+    local STATE_ON_DISK
     log err event=state-behind live="$VERSION" recorded="$OLD_VERSION"
-    state_on_disk "$VERSION"
+    STATE_ON_DISK="$VERSION"
     commit_result "refused: $VERSION already live, state says $OLD_VERSION" || return 0
     notify "$VERSION is already live, state says $OLD_VERSION" \
         "relrotate update $APP: $TARGET already points at $RELEASE_DIR, but the recorded version is $OLD_VERSION (an earlier rollback probably failed). Nothing was changed. Check that $VERSION works, then run: relrotate adopt $APP $VERSION"
 }
 
-# A revert left something other than OLD_VERSION live (state_on_disk). Block
+# A revert left something other than OLD_VERSION live (STATE_ON_DISK). Block
 # the timer: another update would back up those files as $OLD_VERSION and lose
 # the good backups. Returns 1 when a mark could not be written.
 block_updates() {
@@ -127,15 +180,15 @@ block_updates() {
 # Failure after the flip, after revert_to OLD_VERSION: OLD_VERSION is still
 # recorded as installed. When it is live again, "maintenance" is over (#160).
 outcome_update_reverted() {
-    local reason="$1"
+    local reason="$1" STATE_ON_DISK
     # The marks first, then the record and the alert, each by case.
     case "$REVERT_CASE" in
     clean|problems|unhealthy)
-        state_on_disk "$OLD_VERSION"
+        STATE_ON_DISK="$OLD_VERSION"
         set_health "$OLD_VERSION" || return 0
         marks_clear reverted || return 0 ;;
-    incomplete) state_on_disk "$VERSION or a mix of it with $OLD_VERSION"; block_updates || return 0 ;;
-    unswitched) state_on_disk "$VERSION (partly)"; block_updates || return 0 ;;
+    incomplete) STATE_ON_DISK="$VERSION or a mix of it with $OLD_VERSION"; block_updates || return 0 ;;
+    unswitched) STATE_ON_DISK="$VERSION (partly)"; block_updates || return 0 ;;
     esac
     case "$REVERT_CASE" in
     clean)
@@ -165,15 +218,15 @@ outcome_update_reverted() {
 # flip and was not reverted (#131). installed stays OLD_VERSION and nothing
 # is skipped: every timer run tries VERSION again; a pass clears the marker.
 outcome_maintenance() {
-    local reason="$1" page="the maintenance page is up"
+    local reason="$1" page="the maintenance page is up" STATE_ON_DISK
     (( $2 == 0 )) || page="the maintenance page could NOT be put up, so $VERSION is still live"
-    state_on_disk "$VERSION or the maintenance page"
+    STATE_ON_DISK="$VERSION or the maintenance page"
     state_write maintenance "$VERSION" || return 0
     # A symlink app may have no recorded version (it is read from the link,
     # which now names the page): record it, for the retry and for rollback.
-    state_on_disk "the maintenance page"
+    STATE_ON_DISK="the maintenance page"
     state_write installed "$OLD_VERSION" || return 0
-    state_on_disk "$VERSION or the maintenance page"
+    STATE_ON_DISK="$VERSION or the maintenance page"
     commit_result "failed $VERSION ($reason): security release, MAINTENANCE instead of $OLD_VERSION; $page; retried on every timer run" || return 0
     notify_once maintenance "MAINTENANCE: security release $VERSION failed" \
         "relrotate updated $APP to $VERSION, a security release, and it failed: $reason. It was not rolled back to $OLD_VERSION, which that release fixes: $page. Every timer run tries $VERSION again, and the app is back once it passes. Fix the cause, or wait for a newer release. To serve $OLD_VERSION anyway: relrotate rollback $APP (it skips $VERSION)."
@@ -185,20 +238,20 @@ outcome_maintenance() {
 # of the command: 0 only when nothing failed. Mails only on failure.
 outcome_rollback() {
     # An unreadable current version (broken binary) is "unknown": never recorded.
-    local cur="${VERSION:-unknown}" prev="$OLD_VERSION"
+    local cur="${VERSION:-unknown}" prev="$OLD_VERSION" STATE_ON_DISK
     case "$REVERT_CASE" in
     unswitched)
         if state_blocked >/dev/null; then
             # A retry that changed nothing: the earlier partial revert still stands.
             log err event=manual-rollback-failed reason="$REVERT_PROBLEMS" incomplete="$prev"
-            state_on_disk "$prev or a mix of it with $cur"
+            STATE_ON_DISK="$prev or a mix of it with $cur"
             commit_result "manual rollback to $prev INCOMPLETE, retry changed nothing ($REVERT_PROBLEMS); updates blocked until: relrotate rollback $APP" || return 1
             notify "manual rollback to $prev still INCOMPLETE" \
                 "relrotate rollback $APP: retrying the incomplete rollback to $prev changed nothing: $REVERT_PROBLEMS. Files may still be partly on $cur. Updates stay blocked; fix the cause and run: relrotate rollback $APP"
             echo "$APP: retrying the rollback to $prev changed nothing ($REVERT_PROBLEMS); files may still be mixed." >&2
         else
             log err event=manual-rollback-failed reason="$REVERT_PROBLEMS" live="$cur"
-            state_on_disk "$cur"
+            STATE_ON_DISK="$cur"
             commit_result "manual rollback to $prev FAILED ($REVERT_PROBLEMS); $cur still live" || return 1
             notify "manual rollback to $prev FAILED" \
                 "relrotate rollback $APP: $REVERT_PROBLEMS. Nothing was switched; $cur is still live. Check the stored versions under $STATE_DIR and the layout target."
@@ -208,7 +261,7 @@ outcome_rollback() {
     incomplete)
         # Files may be mixed: keep installed/previous/skip as they were, so
         # running rollback again retries the same revert.
-        state_on_disk "$prev or a mix of it with $cur"
+        STATE_ON_DISK="$prev or a mix of it with $cur"
         state_write incomplete "$prev" || return 1
         log err event=manual-rollback-incomplete to="$prev" problems="$REVERT_PROBLEMS"
         commit_result "manual rollback to $prev INCOMPLETE: $REVERT_PROBLEMS; updates blocked until: relrotate rollback $APP" || return 1
@@ -223,7 +276,7 @@ outcome_rollback() {
     # Skip first, so a crash after "installed" never leaves the timer free to
     # reinstall the version we rolled away from; a newer release clears it.
     # --no-skip (a test rollback) leaves it free on purpose.
-    state_on_disk "$prev"
+    STATE_ON_DISK="$prev"
     if (( moved && ! ${NO_SKIP:-0} )); then state_write skip "$cur" || return 1; fi
     state_write installed "$prev" || return 1
     if (( moved )) && ! maint_keeps_previous "$cur"; then state_write previous "$cur" || return 1; fi
@@ -261,9 +314,9 @@ outcome_rollback() {
 # (HEALTHY), record that it recovered or still fails. Returns 1 when the
 # unhealthy mark could not be removed or the result not written (alerted).
 outcome_recheck() {
-    local cur="$1"
+    local cur="$1" STATE_ON_DISK
     local TXN_PHASE="done"   # about what is live now: a lost record alerts
-    state_on_disk "$cur"
+    STATE_ON_DISK="$cur"
     if (( HEALTHY )); then
         state_remove unhealthy || return 1
         state_write last-result "healthy again: $cur passes its health check" || return 1
@@ -273,4 +326,95 @@ outcome_recheck() {
         state_write last-result "still UNHEALTHY: $cur fails its health check (checked $(date -Is))" || return 1
         log err event=still-unhealthy version="$cur"
     fi
+}
+
+# Success: VERSION is live and healthy. The order is the contract: the state
+# writes, the marks, the record, then prune and the log line, then the mail.
+# Returns 1 when a write failed (alerted by the policy).
+outcome_updated() {
+    local STATE_ON_DISK="$VERSION"
+    state_write previous "$OLD_VERSION" || return 1
+    state_write installed "$VERSION" || return 1
+    marks_clear updated || return 1
+    commit_result "updated $OLD_VERSION -> $VERSION" || return 1
+    layout prune
+    log info event=updated from="$OLD_VERSION" to="$VERSION"
+    notify "updated $OLD_VERSION -> $VERSION" \
+        "relrotate updated $APP on $(host_name) from $OLD_VERSION to $VERSION (policy=$POLICY, layout=$LAYOUT)." info
+}
+
+# TERM/INT after the flip started (TXN_PHASE switched): files may be between
+# OLD_VERSION and VERSION. Chained, and ending in return 0: errexit is on or off
+# in a trap, as it was where the signal hit, and a failed write (logged and
+# alerted once) ends the recording but not on_signal's exit.
+outcome_interrupted_switched() {
+    local STATE_ON_DISK="${VERSION:-unknown} or a mix of it with $OLD_VERSION"
+    block_updates \
+        && commit_result "interrupted while switching between $OLD_VERSION and $VERSION; updates blocked until: relrotate rollback $APP" \
+        && notify "INTERRUPTED while switching to $VERSION" \
+            "relrotate was stopped while switching $APP between $OLD_VERSION and $VERSION, after files started to change. Updates are blocked. Run: relrotate rollback $APP (it reverts to $OLD_VERSION), or relrotate adopt $APP <version> if you fixed it by hand." \
+        || return 0
+}
+
+# TERM/INT before the flip (TXN_PHASE pre): nothing changed. Chained as above.
+outcome_interrupted_pre() {
+    local NOTE NOTIFY_KEY SERVING STATE_ON_DISK
+    pre_install_serving interrupted
+    commit_result "interrupted before install of ${VERSION:-?}, nothing changed$NOTE" \
+        && notify_once "$NOTIFY_KEY" "INTERRUPTED before install of ${VERSION:-?}" \
+            "relrotate was stopped while updating $APP to ${VERSION:-?}, before anything changed; $SERVING. It will retry on the next timer run and does not alert again for the same interruption." \
+        || return 0
+}
+
+# outcome_check_failed REASON: a failed release check is recorded in last-result
+# (update only: the caller checks RECORD_FETCH_FAILURE) and mailed once, not on
+# every timer run. The "check-failed" marker, not last-result, says a failure
+# episode is already mailed: other results (a still-unhealthy recheck) may be
+# written in between without starting a new episode. A good check removes it.
+# A lost last-result is logged only; a lost marker costs the dedupe, not the mail (#179).
+outcome_check_failed() {
+    local reason="$1"
+    state_write last-result "check failed: $reason" || true
+    alert_once check-failed episode "$reason" "release check failed" \
+        "relrotate could not check $APP for new releases: $reason. It retries on every timer run and does not mail again until a check succeeds."
+}
+
+# outcome_major_available CUR NEWEST: mail once per out-of-policy release
+# (usually a major bump); the caller has checked the "notified" marker, so the
+# log line is written once per release too. A lost marker repeats the mail (#181).
+outcome_major_available() {
+    local cur="$1" newest="$2"
+    log info event=out-of-policy-release version="$newest" installed="$cur" policy="$POLICY"
+    alert_once notified key "$newest" "$newest available (outside policy=$POLICY)" \
+        "$APP $newest is out; $cur is installed. relrotate will not install it because POLICY=$POLICY. Read the release notes, then upgrade by hand or raise POLICY in $CONF_DIR/apps.d/$APP.conf." info
+}
+
+# Nothing to install: a lost "ok" is logged, the run succeeded (#181).
+outcome_up_to_date() { state_write last-result ok || true; }
+
+# outcome_adopted VERSION: both adopt forms. The admin vouches for the files
+# now, so a past failure is history: its markers go, and the last result
+# says what happened instead of the failure.
+outcome_adopted() {
+    local TXN_PHASE="done" STATE_ON_DISK="$1"   # the admin changed the files: a lost record alerts
+    state_write installed "$1" || exit 1
+    marks_clear adopted || exit 1
+    state_write last-result "adopted $1 by hand ($(date -Is))" || exit 1
+    log info event=adopted version="$1"
+}
+
+# outcome_adopt_history VERSION: host and state agree and nothing is marked, so a
+# failed last result is history. A function, so TXN_PHASE ends with it.
+outcome_adopt_history() {
+    local TXN_PHASE="done" STATE_ON_DISK="$1"   # as in outcome_adopted
+    marks_clear history || exit 1
+    state_write last-result "adopted $1 ($(date -Is))" || exit 1
+    echo "$APP: the earlier failed result is replaced"
+}
+
+# The lock file cannot be opened (acquire_lock; not a dry run). No dedupe: its
+# marker could not be trusted to be written or cleared here.
+outcome_lock_failed() {
+    notify "cannot open the lock file, nothing done" \
+        "relrotate could not open $STATE_DIR/lock for $APP (full or read-only filesystem, or no permission?). Nothing was done. Every run mails this until the lock file can be opened."
 }

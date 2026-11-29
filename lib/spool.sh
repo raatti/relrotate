@@ -4,6 +4,7 @@
 #   spool_append LEVEL SUBJECT BODY  queue one event (of $APP)
 #   spool_claim                      take the digest lock, move the queue into the batch
 #   spool_pending DEST               the batch lines DEST has not had
+#   spool_waiting                    is anything queued or batched, whatever the policy
 #   spool_ack DEST COUNT             DEST has the first COUNT batch lines
 #   spool_finish DEST...             drop the batch once every DEST has all of it
 #
@@ -189,6 +190,15 @@ spool_claim() {
     # shellcheck disable=SC2094  # fd 8 only holds the lock; writers append
     # shellcheck disable=SC2034  # SPOOL_ERR and SPOOL_PATH are read by the caller
     { flock 8 && spool_take "$q"; } 8>>"$q" || { SPOOL_ERR=held; return 1; }
+}
+
+# spool_waiting: is anything waiting for a summary, in the queue or the batch,
+# whatever NOTIFY_POLICY says now? Reads only, takes no lock. A batch that cannot
+# be read counts: the summary run reports why.
+spool_waiting() {
+    [[ -s "$(spool_file)" ]] && return 0
+    spool_load 2>/dev/null || return 0
+    (( SPOOL_N ))
 }
 
 # spool_pending DEST: the batch lines DEST has not had.

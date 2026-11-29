@@ -3,6 +3,7 @@
 #
 #   notify SUBJECT BODY [info|alert]   one event for this app; never fails
 #   notify_digest_wanted               true when NOTIFY_POLICY keeps a summary
+#   notify_digest_due                  true when that, or queued events, call for a summary
 #   digest_flush                       send the queued events, one message per destination
 #   deliver TITLE BODY FOOTER          mail and every NOTIFY destination
 #   deliver_to DEST TITLE BODY FOOTER  one of them
@@ -12,7 +13,8 @@
 #                                      ntfy, webhook); a new kind is one more adapter
 #   notify_curl PROTO ...              the one curl call; URL and payload go in on stdin
 #
-# NOTIFY_POLICY is decided only here (notify_queues, notify_digest_wanted).
+# NOTIFY_POLICY is decided only here (notify_queues, notify_digest_wanted,
+# notify_digest_due).
 # The queue and the batch of the summary: spool.sh.
 # Needs log, host_name (common.sh), spool.sh and USER_AGENT (source.sh); the
 # caller sets APP, STATE_ROOT. Nothing here may change the result of an update;
@@ -25,6 +27,9 @@
 notify_queues() { [[ "$NOTIFY_POLICY" == digest || ( "$NOTIFY_POLICY" == failures && "$1" == info ) ]]; }
 # Is there ever a summary to send (so update-all should run one)?
 notify_digest_wanted() { [[ "$NOTIFY_POLICY" != each ]]; }
+# Should update-all send one? The policy keeps a summary, or events queued under an
+# earlier policy are still waiting (#227).
+notify_digest_due() { notify_digest_wanted || spool_waiting; }
 
 # notify SUBJECT BODY [info|alert]: one event for this app, now or queued; an
 # event that cannot be queued goes out now.

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.5 (2026-11-29)
+
+- **Behaviour change:** a recipe whose last command fails (e.g. a closing `[[ -e FILE ]] && VAR=...` line when FILE is missing) made `update`, `check` and `rollback` exit 1 with no relrotate log line, while `doctor` said the recipe loads. It is now a recipe error: exit 2, an `err` line naming the recipe file and the status, and `doctor` reports it. `adopt` still exits 1 for a recipe it cannot load, now with the same message. Only the status of the recipe's last command counts, as in `doctor` (#225).
+- When an update failed or was interrupted before install while the maintenance page was up, the alert said the old version was still running, and it reset the record that the MAINTENANCE alert had been sent, so the two alerts could alternate on every run. The alert and `last-result` now say the maintenance page is serving, and the MAINTENANCE alert is not repeated (#226).
+- Events queued under `NOTIFY_POLICY=digest` or `failures` were never sent after the policy went back to `each`. `update-all` now sends them whatever the policy, and `doctor` mentions waiting events (#227).
+- A directory or other non-regular file in place of a state file made `status` exit 1 with a `cat` error, and a `held` directory skipped updates forever with an empty reason. It now counts as not set (#228).
+- The README now says `help` ignores extra arguments and exits 0 (#229).
+- **Behaviour change:** a recipe with `VERIFY=checksums-file` and no `CHECKSUM_ASSET` loaded and passed `doctor`, then failed every run at download with exit 1. It is now a recipe error at load: exit 2, and `doctor` says the recipe does not load. The README no longer claims a default `CHECKSUM_ASSET` for `checksums-file`; `sha256-sidecar` keeps `<asset>.sha256` (#244).
+- **Behaviour change:** a gpg signature check (`VERIFY` with `gpg`, or `checksums-file` with `CHECKSUM_SIG_ASSET`) with an empty or relative `GPG_KEYRING` failed only at download, with exit 1. It is now a recipe error at load: exit 2, and `doctor` says the recipe does not load (#252).
+- When the record that an alert was already sent cannot be written (full or read-only filesystem), every mail-once alert now ends with the same sentence, saying it repeats on every run until the named file can be written. The "release check failed" mail used to say "Could not write check-failed in …" instead. The mail about a release outside `POLICY` used to repeat on every run with no word in the mail; it now writes its record before it is sent and says so (#239).
+- Internal: the tests are split into `tests/harness.sh` and one file per area in `tests/areas/`; `tests/run.sh NAME...` runs only those areas (#236). Recipe loading moved into `lib/recipe.sh` (#237), every recorded result and alert into `lib/outcome.sh` (#238), and `update-all` and `doctor` ask `lib/notify.sh` whether a summary is due (#240). No change in behaviour.
+- The README now matches the code: app names may start with `_`, `forgejo:https://...` is a documented source that works like `gitea:` (same token), and chat messages are cut at 1900 characters for Discord and Telegram, 3500 for ntfy and 60000 for webhooks (#245).
+- `docs/HLD.md`: a high-level design document for new maintainers and reviewers (#242).
+
 ## 0.4.4 (2026-11-28)
 
 - The summary batch and its send progress are now one file, `.outbox.batch` in the state directory, written in one step; it replaces `.outbox.sending` and `.outbox.sending.sent`, and a waiting batch is carried over, with its progress, by the first summary run after the upgrade (#208).

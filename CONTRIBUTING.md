@@ -30,12 +30,22 @@ anything a user would notice.
   `maintenance` is optional; `layout_supports` asks whether an adapter has it.
   Adapters: `lib/layout-binary.sh`, `lib/layout-symlink.sh`,
   `lib/layout-container.sh`.
+- `lib/recipe.sh`: loading and validating a recipe (`load_recipe`), the
+  installed version, and `recipe_update_blocker`: can this app update, and if
+  not, why. `cmd_update` and `doctor_app` word the answer each their own way.
 - `lib/marks.sh`: the failure marks (files in `lib/state.sh`), which event
   clears which, the rollback target, and the `maint_*` questions asked while
   the maintenance page is up.
 - `lib/transaction.sh`: the update and rollback transactions. Before the
   flip a failure changes nothing; after it, every failure reverts.
-- `tests/run.sh`: end-to-end tests. `examples/apps.d/`: example recipes.
+- `lib/outcome.sh`: every recorded result and alert (`last-result`, the
+  failure marks, the mail): one function per outcome, including success,
+  interruption, a failed release check and adopt. The state-write policy lives
+  here too. To change what a run says, change it here.
+- `tests/run.sh`: runs the test areas in `tests/areas/`, each in its own
+  process. `tests/run.sh state doctor` runs only those areas,
+  `bash tests/areas/NAME.sh` one alone. `tests/harness.sh`: the stubs and
+  fixtures every area sources. `examples/apps.d/`: example recipes.
 
 ## Recipe pull requests
 

@@ -274,9 +274,10 @@ is the time of the last good one), `SKIP(v)` (a manual rollback left v;
 `relrotate unskip <app>` clears it) and `WAITING(v until date)`.
 `status --json` prints one array with the same fields (`null` when unset).
 
-Unknown options and extra arguments are an error (exit 2, with the usage);
+Unknown options and extra arguments are an error (exit 2, with the usage),
+except for `help`, which ignores extra arguments and exits 0;
 `-n` is refused for `adopt`, `rollback`, `unskip`, `hold`, `unhold`, `enable`, `disable`, `setup` and `digest`. `relrotate` with no command
-prints the usage and exits 2. App names start with a letter or digit.
+prints the usage and exits 2. An app name starts with a letter, a digit or `_`, and continues with letters, digits, `.`, `_` or `-`.
 
 ## Recipe reference
 
@@ -286,15 +287,15 @@ single quotes so relrotate expands them, not the shell.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SOURCE` | | `github:owner/repo` or `gitea:https://host/owner/repo` |
+| `SOURCE` | | `github:owner/repo` or `gitea:https://host/owner/repo`; `forgejo:https://host/owner/repo` works the same as `gitea:` (same API, same `GITEA_TOKEN_FILE` token) |
 | `TAG_PREFIX` | `v` | stripped from tags to get the version |
 | `VERSION_REGEX` | | jq regex for odd tag schemes: a named group `v` is the version; groups `v1`..`v4` are joined with dots, so a date tag `2026-11-18-r1` becomes `2026.11.18.1` (see the npmplus example; use `POLICY=major`) |
 | `ALLOW_PRERELEASE` | `no` | `yes` accepts `X.Y.Z-rc1` style tags |
 | `ASSET` | | asset name template, or `@tarball` for the source archive |
 | `VERIFY` | | space-separated methods, see above |
-| `CHECKSUM_ASSET` | `<asset>.sha256` | for `sha256-sidecar` / `checksums-file` |
+| `CHECKSUM_ASSET` | `<asset>.sha256` for `sha256-sidecar`; none for `checksums-file` | `checksums-file` requires it (a recipe error without it) |
 | `CHECKSUM_SIG_ASSET` | | `checksums-file` only: a detached signature of the checksum file (`SHA256SUMS.asc`), checked with gpgv against `GPG_KEYRING` before the hash; for projects that sign only their checksum file |
-| `GPG_SIG_ASSET`, `GPG_KEYRING` | `<asset>.asc` | for `gpg` (checked with gpgv); the keyring must be an absolute path, and any key in it is accepted, so use one keyring per app |
+| `GPG_SIG_ASSET`, `GPG_KEYRING` | `<asset>.asc` | for `gpg` (checked with gpgv); `GPG_KEYRING` is required for `gpg` and for `checksums-file` with `CHECKSUM_SIG_ASSET`, and must be an absolute path (a recipe error without it); any key in it is accepted, so use one keyring per app |
 | `POLICY` | `minor` | `patch`: same X.Y; `minor`: same X; `major`: anything |
 | `MAJOR_ACTION` | `mail` | `mail` or `ignore` for out-of-policy releases |
 | `MIN_AGE_DAYS` | 0 (or the global value) | install a release only once it is this many days old; a younger one waits (`status`: `WAITING`) and an older eligible one may install meanwhile. A release with no publish date waits |
@@ -320,7 +321,7 @@ single quotes so relrotate expands them, not the shell.
 Global settings (`/etc/relrotate/relrotate.conf`): `GITHUB_TOKEN_FILE` and
 `GITEA_TOKEN_FILE` hold API tokens. A token is never sent over `http://`,
 and a token file that is set but unreadable is an error. The one Gitea
-token goes to every Gitea host a recipe names, unless `GITEA_TOKEN_HOSTS`
+token (`forgejo:` sources too) goes to every Gitea host a recipe names, unless `GITEA_TOKEN_HOSTS`
 (space-separated host names) is set: then only to those. curl is limited
 to https (plus http when a recipe's own `SOURCE` is http), never follows a
 redirect to http, and gets `--` before every URL from release data.
@@ -506,7 +507,9 @@ Each event goes to `MAIL_TO` and to every `NOTIFY` destination in
 The file holds a secret: keep it root-only. relrotate hands the URL to
 curl on stdin, never on its command line, and never logs it. A destination
 that fails is a warning in the journal; it does not fail the update.
-Chat messages are cut at 1900 characters.
+A message longer than the limit is cut and ends with `[cut; see relrotate status]`.
+The limit is 1900 characters for `discord` and `telegram`, 3500 for `ntfy` and
+60000 for `webhook` (the body field).
 
 `NOTIFY_POLICY` decides when messages go out:
 
@@ -614,6 +617,7 @@ tests/run.sh
 
 Synthetic end-to-end tests against fake releases served from `file://`
 URLs, with systemctl and podman stubbed. No root, no network.
+`tests/run.sh state doctor` runs only the named areas (`tests/areas/*.sh`).
 
 `tests/check.sh` runs everything CI runs: `bash -n`, shellcheck on the
 scripts and on the shell-sourced configs and recipes, then the tests.
@@ -631,6 +635,7 @@ requests are squash-merged, so one tidy description matters more than
 tidy commits. A new recipe is welcome too: check it against the
 project's real releases first, as the ones in `examples/apps.d/` are.
 Security problems go through [SECURITY.md](SECURITY.md), not issues.
+How the parts fit together, and why: [docs/HLD.md](docs/HLD.md).
 
 ## License
 

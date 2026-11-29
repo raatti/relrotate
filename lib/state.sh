@@ -13,7 +13,7 @@
 # marks mean and which event clears them: lib/marks.sh. These are the raw
 # writes; relrotate itself writes through state_write and state_remove, which
 # say what a failure does (lib/outcome.sh). Two deliberate exceptions call
-# state_set directly: commit_result (lib/transaction.sh) and notify_once
+# state_set directly: commit_result (lib/transaction.sh) and alert_once
 # (lib/outcome.sh).
 
 # state_set NAME VALUE: atomic write of one state file; every state write
@@ -25,8 +25,9 @@ state_set() {
     printf '%s\n' "$2" > "$f.tmp" && mv -fT "$f.tmp" "$f" || { rm -f -- "$f.tmp" 2>/dev/null; return 1; }
 }
 
-# state_has NAME: set and not empty (state_set never writes an empty file).
-state_has() { [[ -s "$STATE_DIR/$1" ]]; }
+# state_has NAME: set and not empty (state_set never writes an empty file). A
+# directory or other non-regular file at NAME is not set: state_get's cat would fail.
+state_has() { [[ -f "$STATE_DIR/$1" && -s "$STATE_DIR/$1" ]]; }
 
 # state_get NAME: the value, or nothing; always returns 0 (safe under errexit).
 state_get() { if state_has "$1"; then cat "$STATE_DIR/$1"; fi; }

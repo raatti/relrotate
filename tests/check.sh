@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 cd "$(dirname "$0")/.."
 
-scripts=(relrotate install.sh lib/*.sh tests/*.sh .github/release-rpm.sh)
+scripts=(relrotate install.sh lib/*.sh tests/*.sh tests/areas/*.sh .github/release-rpm.sh)
 # Recipes and the global config are sourced as bash. examples/strict.conf
 # is a systemd drop-in, not shell, so it is left out.
 configs=(etc/relrotate.conf examples/apps.d/*.conf)

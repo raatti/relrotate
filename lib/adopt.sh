@@ -221,16 +221,6 @@ adopt_old_updaters() {
     fi
 }
 
-# adopt_history VERSION: host and state agree and nothing is marked, so a failed
-# last result is history. A function, so TXN_PHASE ends with it.
-adopt_history() {
-    local TXN_PHASE="done"   # as in adopt_record
-    state_on_disk "$1"
-    marks_clear history || exit 1
-    state_write last-result "adopted $1 ($(date -Is))" || exit 1
-    echo "$APP: the earlier failed result is replaced"
-}
-
 adopt_takeover() {
     APP="$1"
     valid_app_name "$APP" || die 2 "invalid app name: $APP"
@@ -241,8 +231,8 @@ adopt_takeover() {
         adopt_write_recipe "$recipe"
     fi
     # A recipe that still lacks something (ASSET, VERIFY) is a finding, not a crash.
-    if ! err="$( (load_recipe "$APP") 2>&1 >/dev/null)"; then
-        echo "$APP: the recipe is not complete yet: ${err##*msg=}"
+    if ! err="$(recipe_probe "$APP")"; then
+        echo "$APP: the recipe is not complete yet: $err"
         echo "$APP: edit $recipe, then run again: relrotate adopt $APP"
         exit 1
     fi
@@ -274,7 +264,7 @@ EOF
         exit 2
     fi
     if ! state_has installed; then
-        adopt_record "$ver"
+        outcome_adopted "$ver"
         echo "$APP: recorded installed version $ver"
     else
         echo "$APP: installed version $ver (already recorded)"
@@ -289,7 +279,7 @@ EOF
         elif state_has unhealthy; then
             echo "$APP: $ver is marked unhealthy and checked again on every run; once it is fixed: relrotate adopt $APP $ver"
         elif [[ "$(state_get last-result)" == failed* ]]; then
-            adopt_history "$ver"
+            outcome_adopt_history "$ver"
         fi
     fi
 
