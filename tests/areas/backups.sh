@@ -132,6 +132,7 @@ check "  its backup is a retry's: a plain 1.2.3 one is there" test -f "$first"
 echo '[]' > "$T/releases-none.json"
 STUB_RELEASES="$T/releases-none.json" check "a failed release check in between" attempt
 check "  it was the release check" test -s "$T/state/web/check-failed"
+backoff_over
 check "the next run retries the release" attempt
 touch "$T/fail-pre"
 check "a failure before the flip in between" attempt

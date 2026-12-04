@@ -25,10 +25,12 @@ api_get() {
         file=""
     fi
     if [[ -n "$file" ]]; then
-        [[ -r "$file" ]] || { log err msg="token file is not readable" file="$file"; return 1; }
+        # 125 is no curl exit status: curl never ran.
+        [[ -r "$file" ]] || { log err msg="token file is not readable" file="$file"; return 125; }
         auth="header = \"Authorization: $scheme $(tr -d '[:space:]' < "$file")\""
     fi
-    "$CURL" -fsSL --retry 3 --retry-delay 5 --max-time 60 -A "$USER_AGENT" \
+    # --retry-max-time: without it curl sleeps through any Retry-After, however long.
+    "$CURL" -fsSL --retry 3 --retry-delay 5 --retry-max-time 120 --max-time 60 -A "$USER_AGENT" \
         -H 'Accept: application/json' "${CURL_OPTS[@]+"${CURL_OPTS[@]}"}" \
         --proto "$(curl_proto)" --proto-redir "$(curl_proto)" \
         --config - "$@" -- "$url" <<<"$auth"
@@ -56,15 +58,50 @@ gitea_token_file() {
     printf '%s' "$GITEA_TOKEN_FILE"
 }
 
-# A failed release check: update only records and mails it (outcome_check_failed,
-# lib/outcome.sh); check and dry runs change no state. Exits.
+# fetch_fail REASON [RATE_LIMIT_RESET]: a failed release check. update only
+# records and mails it (outcome_check_failed, lib/outcome.sh); check and dry
+# runs change no state. Exits.
 fetch_fail() {
     local reason="$1"
     log err msg="$APP: $reason"
     if [[ "${RECORD_FETCH_FAILURE:-0}" == 1 ]]; then
-        outcome_check_failed "$reason"
+        outcome_check_failed "$reason" "${2:-}"
     fi
     exit 1
+}
+
+# api_fail RC HEADER_FILE WHAT SPEC [HINT]: fail the check, naming the cause
+# from api_get's status and the headers curl dumped (-D); removes HEADER_FILE.
+# curl appends one block per redirect and retry: the last one counts. The
+# values are the server's: only short digit strings reach arithmetic.
+api_fail() {
+    local rc="$1" file="$2" what="$3" spec="$4" hint="${5:-}"
+    local line name value status="" remaining="" reset="" after="" end=""
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        if [[ "$line" == HTTP/* ]]; then
+            read -r _ status _ <<<"$line"
+            remaining="" reset="" after=""
+            continue
+        fi
+        name="${line%%:*}" value="${line#*:}"; value="${value//[[:space:]]/}"
+        case "${name,,}" in
+            x-ratelimit-remaining) remaining="$value" ;;
+            x-ratelimit-reset) reset="$value" ;;
+            retry-after) after="$value" ;;
+        esac
+    done < "$file"
+    rm -f -- "$file"
+    (( rc != 125 )) || fetch_fail "$what request failed for $spec (token file is not readable)"
+    # Only on 22 (curl -f) is the status the cause.
+    { (( rc == 22 )) && [[ "$status" =~ ^[0-9]{3}$ ]]; } || fetch_fail "$what request failed for $spec (curl exit $rc)"
+    if [[ "$status" == 403 || "$status" == 429 ]]; then
+        if [[ "$after" =~ ^[0-9]{1,9}$ ]]; then end=$(( $(date +%s) + 10#$after ))
+        elif [[ "$remaining" == 0 && "$reset" =~ ^[0-9]{1,10}$ ]]; then end=$((10#$reset))
+        fi
+    fi
+    [[ -n "$end" ]] || fetch_fail "$what request failed for $spec (HTTP $status)"
+    fetch_fail "$what rate limit reached for $spec (HTTP $status), resets at $(date -d "@$end" +%H:%M)$hint" "$end"
 }
 
 # jq: the version a tag stands for. Without VERSION_REGEX, TAG_PREFIX is cut
@@ -85,24 +122,28 @@ tag_version() {
 }
 
 fetch_releases() {
-    local raw kind="${SOURCE%%:*}" spec="${SOURCE#*:}"
+    local raw headers kind="${SOURCE%%:*}" spec="${SOURCE#*:}" hint=""
     case "$kind" in
         github)
             [[ "$spec" =~ ^[^/]+/[^/]+$ ]] || die 2 "$APP: SOURCE must be github:owner/repo"
+            [[ -n "$GITHUB_TOKEN_FILE" ]] || hint="; set GITHUB_TOKEN_FILE in relrotate.conf for a higher limit"
+            headers="$(mktemp)" || fetch_fail "could not create a temporary file"
             raw="$(api_get "https://api.github.com/repos/$spec/releases?per_page=100" \
-                "$GITHUB_TOKEN_FILE" Bearer -H 'X-GitHub-Api-Version: 2022-11-28')" \
-                || fetch_fail "GitHub API request failed for $spec"
+                "$GITHUB_TOKEN_FILE" Bearer -D "$headers" -H 'X-GitHub-Api-Version: 2022-11-28')" \
+                || api_fail "$?" "$headers" "GitHub API" "$spec" "$hint"
             ;;
         gitea|forgejo)
             [[ "$spec" =~ ^https?://[^/]+/[^/]+/[^/]+$ ]] \
                 || die 2 "$APP: SOURCE must be gitea:https://host/owner/repo"
             local host="${spec%/*/*}" path="${spec#"${spec%/*/*}"/}"
+            headers="$(mktemp)" || fetch_fail "could not create a temporary file"
             raw="$(api_get "$host/api/v1/repos/$path/releases?limit=50" \
-                "$(gitea_token_file "$host")" token)" \
-                || fetch_fail "release API request failed for $spec"
+                "$(gitea_token_file "$host")" token -D "$headers")" \
+                || api_fail "$?" "$headers" "release API" "$spec"
             ;;
         *) die 2 "$APP: unknown SOURCE type '$kind' (github|gitea)" ;;
     esac
+    rm -f -- "$headers"
     # A regex, not ${raw//[[:space:]]/}: that takes minutes on a 2 MB list.
     [[ "$raw" =~ [^[:space:]] ]] || fetch_fail "release API returned an empty response for $spec"
 
@@ -137,7 +178,10 @@ fetch_releases() {
         fetch_fail "$n releases fetched for $spec but none has a usable version (TAG_PREFIX='$TAG_PREFIX' VERSION_REGEX='$VERSION_REGEX'); did upstream change its tag scheme?"
     fi
     # A marker left behind only costs the next episode's mail: logged, go on (#181).
-    [[ "${RECORD_FETCH_FAILURE:-0}" != 1 ]] || state_remove check-failed || true
+    if [[ "${RECORD_FETCH_FAILURE:-0}" == 1 ]]; then
+        state_remove check-failed || true
+        state_remove check-backoff || true
+    fi
     log debug msg="releases parsed" count="$(jq length <<<"$RELEASES")"
 }
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.6 (2026-12-04)
+
+- New: `relrotate timers` lists when each enabled app's timer runs in the 4-hour cycle and marks apps within 10 minutes of each other; `relrotate timers spread` gives each its own evenly spaced minute with a drop-in, `50-spread.conf`. After that, `enable` and `disable` spread again, and `doctor` notes timers that are close together (#260).
+- **Behaviour change:** every app on a host checked for releases in the same half hour, which could use up GitHub's 60 requests an hour without a token. Each app's timer now has its own fixed slot in the first 3 hours of the 4-hour window (`RandomizedDelaySec=3h`, `FixedRandomDelay=true`). The delay also applies to a schedule set with `systemctl edit`, and to the catch-up run after downtime; add `RandomizedDelaySec=0` to an override that must run on time (#259).
+- **Behaviour change:** a failed release check was repeated on every timer run. A timer run of `update` (and so `update-all`) now skips the release check for 4 hours after a failure, then 8, 16 and at most 24, until a check succeeds; a skipped run logs `event=check-backoff` and exits 0, or 1 while the live version is still unhealthy. A rate limit is waited out until its reset time, at most 24 hours. `check`, `update -n`, `doctor`, an `update` run by hand and every run while the maintenance page is up ignore the pause, `status` and `doctor` show it, and the mail says when the next try is. The pause is the new state file `check-backoff`, and `status --json` has a `check_backoff` field (#259).
+- A failed release request now says why, in the log, `last-result` and the mail: a rate limit with its reset time (and, for GitHub without a token, `GITHUB_TOKEN_FILE`), the HTTP status, curl's exit status, or an unreadable token file. curl no longer waits out a long `Retry-After` inside a run (#259).
+
 ## 0.4.5 (2026-11-29)
 
 - **Behaviour change:** a recipe whose last command fails (e.g. a closing `[[ -e FILE ]] && VAR=...` line when FILE is missing) made `update`, `check` and `rollback` exit 1 with no relrotate log line, while `doctor` said the recipe loads. It is now a recipe error: exit 2, an `err` line naming the recipe file and the status, and `doctor` reports it. `adopt` still exits 1 for a recipe it cannot load, now with the same message. Only the status of the recipe's last command counts, as in `doctor` (#225).

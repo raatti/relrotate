@@ -42,6 +42,8 @@ anything a user would notice.
   failure marks, the mail): one function per outcome, including success,
   interruption, a failed release check and adopt. The state-write policy lives
   here too. To change what a run says, change it here.
+- `lib/timers.sh`: `relrotate timers` and `timers spread`, and the near pairs
+  `doctor` notes.
 - `tests/run.sh`: runs the test areas in `tests/areas/`, each in its own
   process. `tests/run.sh state doctor` runs only those areas,
   `bash tests/areas/NAME.sh` one alone. `tests/harness.sh`: the stubs and

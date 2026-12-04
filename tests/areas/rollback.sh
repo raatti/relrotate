@@ -133,10 +133,12 @@ check "  a still-unhealthy run sends no mail" test ! -s "$T/log/mail"
 echo '' > "$T/rel-empty2.json"
 STUB_RELEASES="$T/rel-empty2.json" "$RR" update web >/dev/null 2>&1 || true
 check "  a failed check while unhealthy is mailed" test "$(grep -c 'release check failed' "$T/log/mail")" = 1
+backoff_over
 "$RR" update web >/dev/null 2>&1 || true
 check "  then a good check while still unhealthy: still UNHEALTHY recorded" grep -q '^still UNHEALTHY' "$T/state/web/last-result"
 STUB_RELEASES="$T/rel-empty2.json" "$RR" update web >/dev/null 2>&1 || true
 check "  a failure after a good check is a new episode: mailed again" test "$(grep -c 'release check failed' "$T/log/mail")" = 2
+backoff_over
 rm -f "$T/unhealthy" "$T/log/mail"
 check "next run, health passes: exit 0" test "$(rc_of "$RR" update web)" = 0
 check "  marker cleared, last-result says healthy again" bash -c "test ! -e '$T/state/web/unhealthy' && grep -q '^healthy again: 1.2.3' '$T/state/web/last-result'"

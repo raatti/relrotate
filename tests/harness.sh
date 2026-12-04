@@ -21,11 +21,11 @@ RR="$here/../relrotate"
 if [[ -z "${RELROTATE_TEST_T:-}" || -z "${RELROTATE_TEST_TOKEN:-}" \
       || "$(cat "$RELROTATE_TEST_T/.token" 2>/dev/null)" != "$RELROTATE_TEST_TOKEN" ]]; then
     T="$(mktemp -d)"
-    mkdir -p "$T/bin" "$T/sysbin" "$T/home"
+    mkdir -p "$T/bin" "$T/sysbin" "$T/home" "$T/tmp"
     token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
     printf '%s\n' "$token" > "$T/.token"
     for t in bash env awk basename bzip2 cat chmod chown cmp cp curl cut date dirname find flock \
-             grep gzip head id install jq ln ls mkdir mkfifo mktemp mv readlink rm sed sha256sum sleep \
+             grep gzip head id install jq ln ls mkdir mkfifo mktemp mv readlink rm rmdir sed sha256sum sleep \
              sort stat tail tar tee timeout touch tr uname uniq wc xargs; do
         p="$(type -P "$t" || true)"
         [[ -n "$p" ]] || { echo "tests/run.sh: required tool not found: $t" >&2; rm -rf "$T"; exit 2; }
@@ -38,7 +38,7 @@ if [[ -z "${RELROTATE_TEST_T:-}" || -z "${RELROTATE_TEST_TOKEN:-}" \
     done
     real_curl="$(readlink -f "$T/sysbin/curl")"
     rm "$T/sysbin/curl"   # only the wrapper below may call it, by absolute path
-    exec env -i KEEP_T="${KEEP_T:-}" HOME="$T/home" LANG=C.UTF-8 TZ=UTC PATH="$T/bin:$T/sysbin" \
+    exec env -i KEEP_T="${KEEP_T:-}" HOME="$T/home" TMPDIR="$T/tmp" LANG=C.UTF-8 TZ=UTC PATH="$T/bin:$T/sysbin" \
         RELROTATE_TEST_T="$T" RELROTATE_TEST_TOKEN="$token" RELROTATE_TEST_CURL="$real_curl" \
         "$BASH" "$0" "$@"
 fi
@@ -91,7 +91,22 @@ if [[ "\${1:-}" == cat ]]; then cat "$T/units/\$2" 2>/dev/null; exit; fi   # sys
 if [[ " \$* " == *" is-active "* ]]; then [[ ! -e "$T/unhealthy" ]]; exit; fi
 # fail-restart: empty fails every restart, a unit name fails only that unit
 if [[ " \$* " == *" restart "* ]]; then [[ ! -e "$T/fail-restart" ]] || [[ -s "$T/fail-restart" && " \$* " != *" \$(cat "$T/fail-restart") "* ]]; exit; fi
-if [[ " \$* " == *"able --now "* ]]; then [[ ! -e "$T/fail-enable" ]]; exit; fi
+# enable and disable keep the wants link; show answers from the unit dir and $T/next
+if [[ " \$* " == *"able --now "* ]]; then
+    [[ ! -e "$T/fail-enable" ]] || exit 1
+    mkdir -p "$T/unitdir/timers.target.wants"
+    if [[ "\$1" == enable ]]; then ln -sf /nonexistent "$T/unitdir/timers.target.wants/\$3"
+    else rm -f "$T/unitdir/timers.target.wants/\$3"; fi
+    exit 0
+fi
+if [[ "\${1:-}" == show ]]; then
+    [[ ! -e "$T/fail-show" ]] || exit 1
+    case "\$3" in
+        DropInPaths) shopt -s nullglob; echo "$T/unitdir/\${@: -1}.d/"*.conf ;;
+        NextElapseUSecRealtime) cat "$T/next/\${@: -1}" 2>/dev/null ;;
+    esac
+    exit 0
+fi
 if [[ " \$* " == *" daemon-reload "* ]]; then
     if [[ -e "$T/fail-reload-once" ]]; then rm -f "$T/fail-reload-once"; exit 1; fi
     [[ ! -e "$T/fail-reload" ]]; exit
@@ -176,6 +191,14 @@ fi
 if [[ "\$url" == file://* ]]; then
     exec "$real_curl" -q --proto =file --proto-redir =file "\${args[@]}" <<<"\$cfg"
 fi
+# The API answer. STUB_CURL_RC: curl fails with it before any answer.
+# STUB_HTTP: the status (400 and up: exit 22, as -f does); STUB_HEADERS: more
+# response header lines. Both go to the -D file.
+[[ -z "\${STUB_CURL_RC:-}" ]] || exit "\$STUB_CURL_RC"
+for (( i = 0; i < \${#args[@]}; i++ )); do
+    [[ "\${args[i]}" != -D ]] || printf 'HTTP/2 %s \r\n%s\r\n\r\n' "\${STUB_HTTP:-200}" "\${STUB_HEADERS:-server: stub}" > "\${args[i+1]}"
+done
+(( \${STUB_HTTP:-200} < 400 )) || exit 22
 cat "\${STUB_RELEASES:-$T/releases.json}"
 EOF
 cat > "$T/unquote.awk" <<'AWK'
@@ -202,6 +225,8 @@ export RELROTATE_SYSTEMCTL="$T/bin/systemctl" RELROTATE_PODMAN="$T/bin/podman" \
        RELROTATE_SENDMAIL="$T/bin/sendmail" \
        RELROTATE_CURL="$T/bin/curl"
 export RELROTATE_CONF_DIR="$T/etc" RELROTATE_STATE_DIR="$T/state"
+export RELROTATE_UNIT_DIR="$T/unitdir" RELROTATE_MACHINE_ID="$T/machine-id"
+echo 0123456789abcdef0123456789abcdef > "$T/machine-id"
 mkdir -p "$T/etc/apps.d" "$T/state" "$T/assets"
 echo 'MAIL_TO=root@example.net' > "$T/etc/relrotate.conf"
 
@@ -255,7 +280,10 @@ releases_json > "$T/releases.json"
 jq '(.[] | select(.tag_name=="v1.3.0") | .assets[0].digest) = "sha256:'"$(printf '0%.0s' {1..64})"'"' \
     "$T/releases.json" > "$T/releases-bad.json"
 
-reset_logs() { rm -f "$T/log/"* "$T/healthz" "$T/unhealthy" "$T/fail-pull" "$T/fail-reload" "$T/fail-reload-once" "$T/fail-restart" "$T/fail-notify" "$T/fail-notify-url" "$T/no-digest" "$T/image-gone" "$T"/pulled-* "$T/fail-dump" "$T/empty-dump" "$T/fail-tag"; }
+reset_logs() { rm -f "$T/log/"* "$T/healthz" "$T/unhealthy" "$T/fail-pull" "$T/fail-reload" "$T/fail-reload-once" "$T/fail-restart" "$T/fail-notify" "$T/fail-notify-url" "$T/no-digest" "$T/image-gone" "$T"/pulled-* "$T/fail-dump" "$T/empty-dump" "$T/fail-tag" "$T/fail-show"; }
+
+# backoff_over: web's pause after a failed release check has run out.
+backoff_over() { local f="$T/state/web/check-backoff"; [[ ! -f "$f" ]] || sed -i 's/^[0-9]*/0/' "$f"; }
 
 # ------------------------------------------------- symlink layout recipe ---
 web_recipe() {   # policy verify

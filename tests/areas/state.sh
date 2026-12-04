@@ -179,6 +179,7 @@ while read -r m content; do
     check "  1.3.0 is installed" test "$(readlink "$T/www/demo")" = "$T/www/demo-releases/1.3.0"
 done <<'END'
 check-failed earlier failure
+check-backoff 0 1
 waiting 1.3.0 unknown
 skip 1.2.4
 END
@@ -192,7 +193,7 @@ section "unwritable state dir: every command fails loudly"
 # No chmod 555 (root ignores it). Three ways in: every state write, removal and
 # the work dir fail (ro_state); a directory sits where the lock file goes; the
 # chmod in load_recipe fails (read-only filesystem, or not the directory's owner).
-STATE_MARKERS="installed previous last-check last-result waiting notified check-failed held skip incomplete maintenance unhealthy failed-notified"
+STATE_MARKERS="installed previous last-check last-result waiting notified check-failed check-backoff held skip incomplete maintenance unhealthy failed-notified"
 # shellcheck disable=SC2016  # written into the recipe literally
 no_workdir() { echo 'mktemp() { [[ "$*" != *"$STATE_DIR/work."* ]] || return 1; command mktemp "$@"; }' >> "$T/etc/apps.d/web.conf"; }
 ro_state() {

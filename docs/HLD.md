@@ -1,7 +1,7 @@
 # relrotate: high-level design
 
 This document gives a new maintainer or an ops reviewer the whole picture in
-about fifteen minutes, before they read code. It describes relrotate 0.4.5
+about fifteen minutes, before they read code. It describes relrotate 0.4.6
 (see [CHANGELOG.md](../CHANGELOG.md)).
 What the tool does for its users is in [README.md](../README.md). This
 document explains how the parts fit together and why they are built that way.
@@ -119,6 +119,7 @@ flowchart TB
     spool["spool.sh<br/>outbox queue and batch"]
     adopt["adopt.sh<br/>take over an existing install"]
     backup["backup.sh<br/>backup helpers for hooks"]
+    appt["timers.sh<br/>timer listing and spread"]
 
     main --> common
     main --> source
@@ -126,6 +127,7 @@ flowchart TB
     main --> adopt
     main --> layout
     main --> recipe
+    main --> appt
     txn --> verify
     txn --> layout
     txn --> outcome
@@ -170,6 +172,7 @@ agree on, not a process boundary.
 | `lib/spool.sh` | The queue and the batch of events waiting for the summary. | `spool_append`, `spool_claim`, `spool_pending`, `spool_ack`, `spool_finish`. |
 | `lib/adopt.sh` | `adopt <app>` without a version: writes a recipe from what the host shows and records the installed version. | `adopt_takeover`; records through `outcome_adopted` and `outcome_adopt_history`. |
 | `lib/backup.sh` | `backup_sqlite` and `backup_pg` for recipe hooks. | A helper that fails returns 1, which fails the hook. |
+| `lib/timers.sh` | The app timers: the listing, the near pairs and the spread drop-ins. | `timer_rows`, `timer_near`, `timers_list`, `timers_spread`, `spread_active`. |
 
 ### Globals that cross module seams
 
@@ -215,6 +218,7 @@ sequenceDiagram
     opt version marked unhealthy and no maintenance
         M->>O: recheck health, outcome_recheck
     end
+    Note over M: stops here while check-backoff pauses release checks
     M->>S: fetch_releases, pick_candidate
     S-->>M: candidate or none
     alt no candidate or held
@@ -385,6 +389,7 @@ in its place counts as not set.
 | `waiting` | A release held back by `MIN_AGE_DAYS`, and when it is ripe. |
 | `notified` | The newest out-of-policy release already mailed. |
 | `check-failed` | A release-check failure episode already mailed. |
+| `check-backoff` | "UNTIL_EPOCH FAILURES": a timer run of `update` skips the release check until then (not by hand, not under the maintenance page) (4 h doubling to 24 h, or a rate limit's reset). A good check removes it. |
 | `held` | Updates skipped, with the reason (`relrotate hold`). |
 | `incomplete` | The version a partial revert was going to. Blocks updates. |
 | `maintenance` | The failed security release the maintenance page is up for. |
@@ -683,18 +688,21 @@ wins over the RPM.
 | Unit | What it does |
 |---|---|
 | `relrotate@.service` | `relrotate update %i`, one-shot, `Nice=10`, idle I/O, 30 min timeout. |
-| `relrotate@.timer` | Every 4 hours on the clock, up to 30 min random delay, `Persistent=true`. Per app: `relrotate enable <app>`. |
+| `relrotate@.timer` | Every 4 hours on the clock, plus a fixed per-app delay of up to 3 h (`FixedRandomDelay=true`), `Persistent=true`. Per app: `relrotate enable <app>`. |
 | `relrotate-digest.service` | `relrotate digest`, 10 min timeout. |
 | `relrotate-digest.timer` | Daily at 08:00, `Persistent=true`. Enable it when the policy is not `each`. |
 
 One timer per app spreads API calls and lets each app have its own schedule
-through `systemctl edit`.
+through `systemctl edit`. `relrotate timers spread` replaces the hashed delay
+with one drop-in per app (`50-spread.conf`, an exact minute, evenly spaced,
+offset per host by `/etc/machine-id`); `enable` and `disable` then redo it, and
+a user's `override.conf` sorts after it and wins (#260).
 
 ### Commands an admin uses
 
 | Command | Use |
 |---|---|
-| `status [app]`, `status --json` | One line per app with flags: `INCOMPLETE`, `UNHEALTHY`, `MAINTENANCE`, `HELD`, `CHECK-FAILED`, `SKIP`, `WAITING`. |
+| `status [app]`, `status --json` | One line per app with flags: `INCOMPLETE`, `UNHEALTHY`, `MAINTENANCE`, `HELD`, `CHECK-FAILED`, `SKIP`, `WAITING`, and "release checks paused until". |
 | `doctor [app]` | Checks recipes, the newest release's assets, paths, keyrings, notifications, file owners and modes. Changes nothing. Exit 1 on any FAIL. |
 | `check <app>`, `update -n <app>` | See what would happen; the dry run downloads and verifies only. |
 | `hold <app> [reason]`, `unhold <app>` | Freeze an app on its version. Rollback and adopt still work. |
@@ -703,6 +711,7 @@ through `systemctl edit`.
 | `adopt <app> <ver>` | Record the installed version after a fix by hand; clears the blocks. |
 | `adopt [--source kind:spec] <app>` | Take over an existing install; writes a recipe, never touches the app, lists old updaters. |
 | `enable`, `disable`, `setup`, `list`, `update-all`, `digest` | Timers, first-time questions, the app list, a run over all apps, the summary. |
+| `timers [spread]` | When each enabled app's timer runs; `spread` (root) gives each its own evenly spaced minute. |
 
 ### Exit code contract
 
@@ -719,7 +728,8 @@ For tests and non-standard installs: `RELROTATE_LIB_DIR`,
 `RELROTATE_CONF_DIR`, `RELROTATE_EXAMPLES_DIR`, `RELROTATE_STATE_DIR`,
 `RELROTATE_SYSTEMCTL`, `RELROTATE_PODMAN`, `RELROTATE_SENDMAIL`,
 `RELROTATE_CURL`, `RELROTATE_QUADLET_DIRS` and `RELROTATE_UPDATER_DIRS`
-(where `adopt` looks), and `RELROTATE_DEBUG`. They are how the tests swap in
+(where `adopt` looks), `RELROTATE_UNIT_DIR` and `RELROTATE_MACHINE_ID` (the
+app timers), and `RELROTATE_DEBUG`. They are how the tests swap in
 stubs. Because they name programs run as root, sudo must not pass them through
 (section 8).
 

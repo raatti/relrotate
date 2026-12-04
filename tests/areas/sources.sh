@@ -35,10 +35,13 @@ STUB_RELEASES="$T/rel-empty.json" "$RR" update web >/dev/null 2>&1 && rc=0 || rc
 check "empty response: update exits 1 (got $rc)" test "$rc" = 1
 check "empty response: last-result says check failed" grep -q '^check failed: .*empty' "$T/state/web/last-result"
 check "empty response: mailed" test "$(grep -c 'release check failed' "$T/log/mail")" = 1
+backoff_over
 STUB_RELEASES="$T/rel-empty.json" "$RR" update web >/dev/null 2>&1 || true
 check "second failing run: not mailed again" test "$(grep -c 'release check failed' "$T/log/mail")" = 1
+backoff_over
 STUB_RELEASES="$T/rel-garbage.json" "$RR" update web >/dev/null 2>&1 || true
 check "failure of another kind while failing: still one mail" test "$(grep -c 'release check failed' "$T/log/mail")" = 1
+backoff_over
 check "update after recovery succeeds" "$RR" update web
 check "success overwrites last-result" grep -q '^updated' "$T/state/web/last-result"
 STUB_RELEASES="$T/rel-empty.json" "$RR" update web >/dev/null 2>&1 || true
@@ -49,10 +52,13 @@ while read -r m mails want; do
     rc=0; out="$(STUB_RELEASES="$T/rel-empty.json" "$RR" update web 2>&1)" || rc=$?
     check "the $m write fails: exit 1, logged (#179)" bash -c "[[ $rc == 1 ]] && grep -q 'event=state-write-failed marker=$m' <<<\"\$1\"" _ "$out"
     check "  mailed; only a lost check-failed is told in the mail ($want)" bash -c "grep -q '^Subject:.*release check failed' '$T/log/mail' && [[ \$(grep -c 'Correction: relrotate could not record that it sent this alert, so it repeats on every run until $T/state/web/check-failed can be written\\.' '$T/log/mail') == $want ]]"
+    backoff_over
     STUB_RELEASES="$T/rel-empty.json" "$RR" update web >/dev/null 2>&1 || true
     check "  mails after two failing runs: $mails" test "$(grep -c '^Subject:.*release check failed' "$T/log/mail")" = "$mails"
     rm -r "$T/state/web/$m.tmp"; : > "$T/log/mail"
+    backoff_over
     STUB_RELEASES="$T/rel-empty.json" "$RR" update web >/dev/null 2>&1 || true
+    backoff_over
     STUB_RELEASES="$T/rel-empty.json" "$RR" update web >/dev/null 2>&1 || true
     check "  writable again: $(( mails - 1 )) more mail(s) in two runs, then deduplicated" \
         test "$(grep -c '^Subject:.*release check failed' "$T/log/mail")" = "$(( mails - 1 ))"
@@ -74,6 +80,110 @@ check "check on an empty response fails (got $rc)" test "$rc" = 1
 check "check records nothing" bash -c "[[ ! -e '$T/state/web/last-result' && ! -e '$T/log/mail' ]]"
 STUB_RELEASES="$T/rel-empty.json" "$RR" update -n web >/dev/null 2>&1 || true
 check "dry run records nothing" bash -c "[[ ! -e '$T/state/web/last-result' && ! -e '$T/log/mail' ]]"
+
+section "release sources: the backoff after a failed check (#259)"
+until_of() { awk '{print $1}' "$T/state/web/check-backoff"; }
+fails_of() { awk '{print $2}' "$T/state/web/check-backoff"; }
+# near EPOCH SECONDS: EPOCH is SECONDS from now, give or take a slow run.
+near() { local d=$(( $1 - $(date +%s) - $2 )); (( d >= -60 && d <= 5 )); }
+api_calls() { local n; n="$(grep -c 'api\.github\.com' "$T/log/curl" 2>/dev/null || true)"; echo "${n:-0}"; }
+# INVOCATION_ID: systemd sets it; the pause holds only for timer runs.
+fail_run() { rc=0; out="$(INVOCATION_ID=t STUB_RELEASES="$T/rel-empty.json" "$RR" update web 2>&1)" || rc=$?; }
+reset_logs; web_install_old; web_recipe minor api-digest
+step=0
+for hours in 4 8 16 24 24; do
+    step=$((step + 1)); backoff_over; fail_run
+    check "failure $step: the next check in $hours h" near "$(until_of)" $((hours * 3600))
+    check "  counted" test "$(fails_of)" = "$step"
+done
+check "the mail says when it tries again" bash -c "rm -rf '$T/state/web' '$T/log/mail'; STUB_RELEASES='$T/rel-empty.json' '$RR' update web >/dev/null 2>&1; at=\$(date -d @\$(awk '{print \$1}' '$T/state/web/check-backoff') +%H:%M); grep -qF \"It tries again after \$at, then less often (at most once a day) until a check succeeds, and does not mail again until then.\" '$T/log/mail'"
+before="$(cat "$T/state/web/check-backoff")"; reset_logs; fail_run
+check "a run inside the pause: exit 0 (got $rc)" test "$rc" = 0
+check "  no API request, no mail" bash -c "[[ $(api_calls) == 0 && ! -e '$T/log/mail' ]]"
+check "  logs event=check-backoff with the end" grep -qF "level=info app=web event=check-backoff until=$(date -Is -d "@$(until_of)")" <<<"$out"
+check "  the state is untouched, last-result still says check failed" bash -c "[[ \$(cat '$T/state/web/check-backoff') == '$before' ]] && grep -q '^check failed' '$T/state/web/last-result'"
+paused="release checks paused until $(date -d "@$(until_of)" '+%F %H:%M')"
+check "status shows the pause" bash -c "'$RR' status web | sed 's/ last=.*//' | grep -qF '$paused'"
+check "status --json lists check_backoff" test "$("$RR" status web --json | jq -r '.[0].check_backoff')" = "$before"
+reset_logs; out="$(STUB_RELEASES="$T/rel-empty.json" "$RR" doctor web 2>&1)" || true
+check "doctor shows the pause and asks anyway" bash -c "grep -qF 'note  $paused' <<<\"\$1\" && [[ $(api_calls) == 1 ]]" _ "$out"
+reset_logs; "$RR" check web >/dev/null 2>&1 && rc=0 || rc=$?
+check "check ignores the pause and keeps it" test "$rc:$(api_calls):$(cat "$T/state/web/check-backoff")" = "0:1:$before"
+reset_logs; "$RR" update -n web >/dev/null 2>&1 && rc=0 || rc=$?
+check "a dry run ignores it and keeps it" test "$rc:$(api_calls):$(cat "$T/state/web/check-backoff")" = "0:1:$before"
+reset_logs; out="$(INVOCATION_ID=t "$RR" update-all 2>&1)" || true
+check "update-all keeps to it too" bash -c "grep -q 'app=web event=check-backoff' <<<\"\$1\" && [[ $(api_calls) == 0 ]]" _ "$out"
+reset_logs; STUB_RELEASES="$T/rel-empty.json" "$RR" update web >/dev/null 2>&1 || true
+check "update by hand ignores the pause" test "$(api_calls)" = 1
+echo "$before" > "$T/state/web/check-backoff"; echo 1.2.3 > "$T/state/web/maintenance"; reset_logs; fail_run
+check "a timer run under the maintenance page ignores the pause" test "$(api_calls)" = 1
+rm -f "$T/state/web/maintenance"; echo "$before" > "$T/state/web/check-backoff"
+echo 1.2.3 > "$T/state/web/unhealthy"; touch "$T/unhealthy"; rm -f "$T/log/curl"; fail_run
+check "inside the pause a still-unhealthy version is rechecked: exit 1, no API request" bash -c "[[ $rc == 1 && $(api_calls) == 0 ]] && grep -q 'event=still-unhealthy' <<<\"\$1\" && grep -q 'event=check-backoff' <<<\"\$1\"" _ "$out"
+rm -f "$T/unhealthy"; fail_run
+check "  and recorded healthy again: exit 0" bash -c "[[ $rc == 0 && ! -e '$T/state/web/unhealthy' ]] && grep -q '^healthy again' '$T/state/web/last-result'"
+echo "$(( $(date +%s) + 900 )) 1" > "$T/state/web/check-backoff"; reset_logs; fail_run
+check "15 minutes before the end: still paused" test "$(api_calls)" = 0
+echo "$(( $(date +%s) + 300 )) 1" > "$T/state/web/check-backoff"; reset_logs; fail_run
+check "5 minutes before the end: checks (timer jitter)" test "$(api_calls):$(fails_of)" = 1:2
+echo "$(( $(date +%s) + 30 * 86400 )) 1" > "$T/state/web/check-backoff"; reset_logs; fail_run
+check "an end more than a day ahead (clock set back) is not believed" test "$(api_calls)" = 1
+echo 'junk' > "$T/state/web/check-backoff"; reset_logs; fail_run
+check "an unreadable check-backoff counts from the start" test "$(api_calls):$(fails_of)" = 1:1
+backoff_over; reset_logs
+check "a good check after the pause: update runs" "$RR" update web
+check "  and removes check-backoff with check-failed" bash -c "[[ ! -e '$T/state/web/check-backoff' && ! -e '$T/state/web/check-failed' ]]"
+check "  status says nothing of a pause" bash -c "! '$RR' status web | grep -q paused"
+
+section "release sources: the cause of a failed request (#259)"
+mkdir -p "$T/tmpd"
+api_run() {   # [VAR=value...]: a fresh app and one update with that API answer
+    reset_logs; web_install_old; web_recipe minor api-digest
+    rc=0; out="$(env TMPDIR="$T/tmpd" "$@" "$RR" update web 2>&1)" || rc=$?
+}
+last() { cat "$T/state/web/last-result"; }
+reset_at=$(( $(date +%s) + 1800 ))
+api_run STUB_HTTP=403 STUB_HEADERS=$'X-RateLimit-Remaining: 0\r\nx-ratelimit-reset: '"$reset_at"
+want="GitHub API rate limit reached for example/demo (HTTP 403), resets at $(date -d "@$reset_at" +%H:%M); set GITHUB_TOKEN_FILE in relrotate.conf for a higher limit"
+check "rate limit (403, remaining 0): exit 1, the reason names it, the reset and the token" test "$rc:$(last)" = "1:check failed: $want"
+check "  logged and mailed" bash -c "grep -qF '$want' <<<\"\$1\" && grep -qF '$want. It tries again after $(date -d "@$reset_at" +%H:%M),' '$T/log/mail'" _ "$out"
+check "  paused until the reset, not counted" test "$(cat "$T/state/web/check-backoff")" = "$reset_at 0"
+echo "0 2" > "$T/state/web/check-backoff"
+STUB_HTTP=429 STUB_HEADERS='retry-after: 7200' "$RR" update web >/dev/null 2>&1 || true
+check "429 with Retry-After: paused that long" near "$(until_of)" 7200
+check "  FAILURES unchanged" test "$(fails_of)" = 2
+api_run STUB_HTTP=403 STUB_HEADERS=$'x-ratelimit-remaining: 0\r\nx-ratelimit-reset: '"$(( $(date +%s) + 10 * 86400 ))"
+check "a reset ten days off is capped at a day" near "$(until_of)" 86400
+api_run STUB_HTTP=403 STUB_HEADERS='x-ratelimit-remaining: 12'
+check "403 with requests left is an ordinary failure" test "$(last):$(fails_of)" = "check failed: GitHub API request failed for example/demo (HTTP 403):1"
+api_run STUB_HTTP=429 STUB_HEADERS='retry-after: 99999999999999999999'
+check "an absurd Retry-After is not believed" test "$(last):$(fails_of)" = "check failed: GitHub API request failed for example/demo (HTTP 429):1"
+api_run STUB_HTTP=502
+check "another status is named" test "$(last)" = "check failed: GitHub API request failed for example/demo (HTTP 502)"
+api_run STUB_HTTP=429 STUB_HEADERS=$'retry-after: 100\r\n\r\nHTTP/2 502 '
+check "only the last response of a retried request counts" test "$(last)" = "check failed: GitHub API request failed for example/demo (HTTP 502)"
+api_run STUB_CURL_RC=7
+check "no response at all: curl's exit status" test "$(last)" = "check failed: GitHub API request failed for example/demo (curl exit 7)"
+check "curl may not sleep through a long Retry-After" grep -q -- '--retry-max-time 120' "$T/log/curl"
+api_run STUB_HTTP=200
+check "a good request: updated" test "$rc" = 0
+check "no header file is left behind" test -z "$(ls -A "$T/tmpd")"
+cp "$T/etc/relrotate.conf" "$T/etc/relrotate.conf.bak"
+echo dummy-token > "$T/etc/gh.token"; echo "GITHUB_TOKEN_FILE=$T/etc/gh.token" >> "$T/etc/relrotate.conf"
+api_run STUB_HTTP=429 STUB_HEADERS='retry-after: 60'
+check "with a token set, the rate limit does not suggest one" bash -c "grep -q 'rate limit reached' '$T/state/web/last-result' && ! grep -q GITHUB_TOKEN_FILE '$T/state/web/last-result'"
+rm -f "$T/etc/gh.token"; api_run
+check "an unreadable token file is named as the cause" test "$(last)" = "check failed: GitHub API request failed for example/demo (token file is not readable)"
+cp "$T/etc/relrotate.conf.bak" "$T/etc/relrotate.conf"; rm -f "$T/etc/relrotate.conf.bak"
+printf 'SOURCE=forgejo:https://git.example/owner/repo\nPOLICY=minor\nLAYOUT=container\nQUADLET=%s\nIMAGE=x\n' "$T/quadlet/demo.container" > "$T/etc/apps.d/gt.conf"
+mkdir -p "$T/quadlet"; printf '[Container]\nImage=x:v1.2.3\n' > "$T/quadlet/demo.container"
+rm -rf "$T/state/gt"; "$RR" adopt gt 1.2.3 >/dev/null 2>&1
+STUB_HTTP=429 STUB_HEADERS='Retry-After: 600' "$RR" update gt >/dev/null 2>&1 || true
+check "forgejo: the same rate limit handling, no GitHub hint" grep -qE '^check failed: release API rate limit reached for https://git\.example/owner/repo \(HTTP 429\), resets at [0-9]{2}:[0-9]{2}$' "$T/state/gt/last-result"
+rm -rf "$T/state/gt"
+STUB_HTTP=503 "$RR" update gt >/dev/null 2>&1 || true
+check "forgejo: another status is named" grep -qx 'check failed: release API request failed for https://git.example/owner/repo (HTTP 503)' "$T/state/gt/last-result"
+rm -rf "$T/etc/apps.d/gt.conf" "$T/state/gt" "$T/quadlet/demo.container" "$T/tmpd"
 
 section "release sources: filters and ordering"
 mkdir -p "$T/quadlet"; printf '[Container]\nImage=docker.io/example/zero:v0.5.1\n' > "$T/quadlet/zero.container"

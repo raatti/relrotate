@@ -75,7 +75,22 @@ If the release list cannot be fetched, is empty, or has releases but none
 with a usable version (upstream changed its tag scheme), `update` exits 1,
 writes `check failed: <reason>` to `last-result` and mails once; it does
 not mail again until a check succeeds (if `check-failed` cannot be written,
-every failing run mails). `check` and `update -n` change no state.
+every failing run mails). `check` and `update -n` change no state. The reason
+names the cause of a failed request: a rate limit and when it resets, the
+HTTP status, or curl's exit status.
+
+After a failed check, timer runs of `update` and `update-all` skip the
+release check for 4 hours, then 8, 16 and at most 24, until a check succeeds. A rate limit
+(HTTP 403 or 429 with `x-ratelimit-remaining: 0` or `Retry-After`) is waited
+out until its reset instead, at most 24 hours. A skipped run logs
+`event=check-backoff until=...` and exits 0 (1 while the live version is
+still unhealthy: its health is checked as usual). `check`, `update -n`,
+`doctor`, an `update` run by hand (outside systemd) and every run while the
+maintenance page is up ignore the pause.
+
+Without a token GitHub allows 60 API requests an hour per IP address, shared
+by every app behind that address. Set `GITHUB_TOKEN_FILE` in
+`relrotate.conf` for a much higher limit, above all with many apps.
 
 ## Install
 
@@ -250,6 +265,10 @@ relrotate unhold <app>
 relrotate enable <app>         turn on the app's timer: systemctl enable --now
                                relrotate@<app>.timer
 relrotate disable <app>        turn the timer off
+relrotate timers               when each enabled app's timer runs (see
+                               "Spreading the timers")
+relrotate timers spread        give each enabled app its own evenly spaced
+                               minute in the 4-hour cycle; root
 relrotate setup                ask where notifications go (mail, discord,
                                ntfy, webhook) when none are set, and whether
                                relrotate should update itself; install.sh
@@ -270,13 +289,14 @@ relrotate update-all           update every app, then send the summary (see
 `status` shows flags before `last=`: `INCOMPLETE(...)`, `UNHEALTHY(v)`,
 `MAINTENANCE(v)` (a failed security release, see below),
 `HELD(reason)`, `CHECK-FAILED` (the last release check failed; `last-check`
-is the time of the last good one), `SKIP(v)` (a manual rollback left v;
+is the time of the last good one), `release checks paused until <local time>`
+(see "Versions and policy"), `SKIP(v)` (a manual rollback left v;
 `relrotate unskip <app>` clears it) and `WAITING(v until date)`.
 `status --json` prints one array with the same fields (`null` when unset).
 
 Unknown options and extra arguments are an error (exit 2, with the usage),
 except for `help`, which ignores extra arguments and exits 0;
-`-n` is refused for `adopt`, `rollback`, `unskip`, `hold`, `unhold`, `enable`, `disable`, `setup` and `digest`. `relrotate` with no command
+`-n` is refused for `adopt`, `rollback`, `unskip`, `hold`, `unhold`, `enable`, `disable`, `timers`, `setup` and `digest`. `relrotate` with no command
 prints the usage and exits 2. An app name starts with a letter, a digit or `_`, and continues with letters, digits, `.`, `_` or `-`.
 
 ## Recipe reference
@@ -413,7 +433,8 @@ health check) is then not reverted:
   the service is down for maintenance, and the service is restarted.
 - The state keeps the old version as installed, nothing is skipped, and
   `status` shows `MAINTENANCE(<version>)`; one alert per version.
-- Every timer run tries the release again. Once it passes (you fixed the
+- Every timer run tries the release again, even while release checks are
+  paused after a failed one. Once it passes (you fixed the
   config, or a newer release arrived), the app is back and the mark clears.
   If the page could not be put up, the failed release is still live: it is
   retried as it is, without extracting it again (no `post_extract`).
@@ -550,9 +571,12 @@ alert rule.
 
 ## Schedule
 
-Default: every 4 hours on the clock (00:00, 04:00, ...) plus up to 30
-minutes of jitter. A run missed while the host was down is caught up once
-at boot (`Persistent=true`). Per app:
+Default: every 4 hours on the clock (00:00, 04:00, ...) plus a delay of up to
+3 hours that stays the same for each app on a host (`RandomizedDelaySec=3h`,
+`FixedRandomDelay=true`), so the apps do not all ask the APIs at once. A run
+missed while the host was down is caught up once after boot, after the same
+delay (`Persistent=true`). The delay applies to your own schedule too; add
+`RandomizedDelaySec=0` to run on time. Per app:
 
 ```bash
 sudo systemctl edit relrotate@forgejo.timer
@@ -562,6 +586,39 @@ sudo systemctl edit relrotate@forgejo.timer
 [Timer]
 OnCalendar=
 OnCalendar=Mon 03:00
+```
+
+### Spreading the timers
+
+The default slot comes from a hash, so two apps can still land minutes apart.
+`relrotate timers` lists every enabled `relrotate@<app>.timer`: `SLOT`, its
+minute in the 4-hour cycle (`+H:MM`, local time; `?` when systemd names no next
+run), `NEXT RUN`, `!near <apps>` for apps within 10 minutes of each other (also
+a `doctor` note), and `SOURCE`: `random` (the default above), `spread`, or
+`override` (a drop-in of your own sets the schedule).
+
+```bash
+sudo relrotate timers spread
+```
+
+sorts the enabled apps by name, gives them minutes 240/n apart, starting at an
+offset below that step taken from a hash of `/etc/machine-id` (so two hosts do
+not line up), writes one drop-in per app,
+`/etc/systemd/system/relrotate@<app>.timer.d/50-spread.conf`
+(`OnCalendar=*-*-* H/4:MM:00`, `RandomizedDelaySec=0`), removes those of apps
+no longer enabled and runs `systemctl daemon-reload`. While any such drop-in
+exists, `relrotate enable` and `disable` spread again (a failure there is
+logged, and they still succeed); plain `systemctl enable` does not. Disabling
+the last spread app removes the last drop-in, so run `timers spread` again
+afterwards. With more than 21 apps the step is 10 minutes or less, so `!near`
+marks remain. Your `systemctl edit` override (`override.conf`) sorts after
+`50-spread.conf` and wins; it keeps `RandomizedDelaySec=0` unless it sets its
+own. To undo the spread:
+
+```bash
+( set -euo pipefail
+  sudo rm -f /etc/systemd/system/relrotate@*.timer.d/50-spread.conf
+  sudo systemctl daemon-reload )
 ```
 
 ## Known limits
@@ -601,6 +658,7 @@ recipes too; installed apps and their release directories stay as they are.
   systemctl list-units --plain --no-legend 'relrotate@*.timer' | awk '{print $1}' \
       | xargs -r systemctl disable --now
   systemctl disable --now relrotate-digest.timer 2>/dev/null || true
+  rm -f /etc/systemd/system/relrotate@*.timer.d/50-spread.conf   # timers spread
   rm -f /etc/systemd/system/relrotate@.service /etc/systemd/system/relrotate@.timer \
         /etc/systemd/system/relrotate-digest.service /etc/systemd/system/relrotate-digest.timer
   rm -f /usr/local/sbin/relrotate

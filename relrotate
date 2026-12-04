@@ -19,6 +19,9 @@
 #   unhold  <app>          let updates run again
 #   enable  <app>          turn on the app's timer (relrotate@<app>.timer)
 #   disable <app>          turn the timer off
+#   timers  [spread]       when each enabled app's timer runs in the 4-hour
+#                          cycle; spread: give each its own evenly spaced
+#                          minute (root)
 #   setup                  ask where notifications go, if nothing is set yet
 #   status  [app]          show state for one or all apps (--json for scripts)
 #   doctor  [app]          check recipes, releases and paths; change nothing
@@ -36,7 +39,7 @@
 set -Eeuo pipefail
 shopt -s nullglob
 
-RELROTATE_VERSION="0.4.5"
+RELROTATE_VERSION="0.4.6"
 
 # Locations (overridable for tests and non-standard installs)
 LIB_DIR="${RELROTATE_LIB_DIR:-}"
@@ -87,6 +90,8 @@ STATE_ROOT="${RELROTATE_STATE_DIR:-/var/lib/relrotate}"
 . "$LIB_DIR/adopt.sh"
 # shellcheck source=lib/backup.sh
 . "$LIB_DIR/backup.sh"
+# shellcheck source=lib/timers.sh
+. "$LIB_DIR/timers.sh"
 
 usage() {
     sed -n '2,/^$/{s/^# \{0,1\}//;p}' "${BASH_SOURCE[0]}"
@@ -132,6 +137,16 @@ cmd_update() {
     fi
     if state_has held; then
         log info event=held reason="$(state_get held)"
+        (( ! still_unhealthy )) || return 1
+        return 0
+    fi
+    # After a failed release check the next timer runs leave the API alone
+    # (#259). By hand (no systemd INVOCATION_ID) it always checks, and so does
+    # every run while the maintenance page is up: that waits for a release.
+    local paused
+    if (( ! DRY_RUN )) && [[ -n "${INVOCATION_ID:-}" ]] && ! state_has maintenance \
+        && paused="$(backoff_until)"; then
+        log info event=check-backoff until="$(date -Is -d "@$paused")"
         (( ! still_unhealthy )) || return 1
         return 0
     fi
@@ -229,6 +244,18 @@ cmd_timer() {
     echo "$APP: relrotate@$APP.timer ${1}d"
     [[ "$1" != enable || -n "$MAIL_TO" ]] || (( ${#NOTIFY[@]} )) \
         || echo "$APP: results go to the journal only; for mail or chat set MAIL_TO or NOTIFY in $CONF_DIR/relrotate.conf"
+    # Once spread, the slots follow the set of enabled apps. In a subshell: a
+    # failure is logged and does not fail enable or disable.
+    spread_active || return 0
+    if ( timers_spread ); then echo "timers spread again; see: relrotate timers"
+    else log err event=respread-failed msg="the timers were not spread again; run: relrotate timers spread"
+    fi
+}
+
+# timers [spread]: the table, after spreading when asked to.
+cmd_timers() {
+    [[ -z "$1" ]] || timers_spread
+    timers_list
 }
 
 conf_set() { file_set "$CONF_DIR/relrotate.conf" "$1" "$2"; }
@@ -321,14 +348,14 @@ setup_notifications() {
 status_json() {
     local STATE_DIR="$STATE_ROOT/$1" f
     local -a args=(--arg app "$1")
-    for f in installed previous last-check last-result incomplete maintenance unhealthy held skip check-failed waiting; do
+    for f in installed previous last-check last-result incomplete maintenance unhealthy held skip check-failed check-backoff waiting; do
         if state_has "$f"; then args+=(--arg "${f//-/_}" "$(state_get "$f")")
         else args+=(--argjson "${f//-/_}" null); fi
     done
     jq -nc "${args[@]}" '{app: $app, installed: $installed, previous: $previous,
         last_check: $last_check, last_result: $last_result, incomplete: $incomplete,
         maintenance: $maintenance, unhealthy: $unhealthy, held: $held, skip: $skip, check_failed: $check_failed,
-        waiting: $waiting}'
+        check_backoff: $check_backoff, waiting: $waiting}'
 }
 
 cmd_status() {
@@ -342,15 +369,18 @@ cmd_status() {
         for a in "${apps[@]}"; do status_json "$a"; done | jq -s .
         return 0
     fi
+    local paused
     for a in "${apps[@]}"; do
+        paused="$(STATE_DIR="$STATE_ROOT/$a" backoff_note)" || paused=""
         # Flags go before last=, which stays the free-text end of the line.
-        status_json "$a" | jq -r '
+        status_json "$a" | jq -r --arg paused "$paused" '
             def v: . // "-";
             ([ (select(.incomplete) | "INCOMPLETE(rollback to \(.incomplete))"),
                (select(.maintenance) | "MAINTENANCE(\(.maintenance))"),
                (select(.unhealthy) | "UNHEALTHY(\(.unhealthy))"),
                (select(.held) | "HELD(\(.held))"),
                (select(.check_failed) | "CHECK-FAILED"),
+               (select($paused != "") | $paused),
                (select(.skip) | "SKIP(\(.skip))"),
                (select(.waiting) | "WAITING(\(.waiting | sub(" "; " until ")))") ]
              | map(" " + .) | join("")) as $flags
@@ -420,7 +450,21 @@ doctor_global() {
     [[ -n "$MAIL_TO" ]] || (( ${#NOTIFY[@]} )) || doctor_note "MAIL_TO=none and no NOTIFY: results go to the journal only"
     ! notify_digest_wanted || doctor_note "NOTIFY_POLICY=$NOTIFY_POLICY: enable relrotate-digest.timer, or queued events are never sent"
     ! spool_waiting || doctor_note "events are waiting for a summary in $(spool_file) or $(spool_batch) (any NOTIFY_POLICY): update-all or relrotate digest sends them"
+    doctor_timers
     return "$DOCTOR_RC"
+}
+
+doctor_timers() {
+    local rows app slot other near
+    rows="$(timer_rows 2>/dev/null)" || { doctor_note "cannot read the app timers from systemd"; return 0; }
+    while IFS='|' read -r app slot _; do
+        [[ -n "$app" ]] || continue
+        near="$(timer_near "$rows" "$app" "$slot")"
+        for other in ${near//,/ }; do
+            [[ "$app" > "$other" ]] \
+                || doctor_note "the timers of $app and $other run within 10 minutes of each other; spread them: relrotate timers spread"
+        done
+    done <<<"$rows"
 }
 
 doctor_app() {
@@ -449,6 +493,8 @@ doctor_app() {
     [[ -z "$RECIPE_BLOCKED" ]] || doctor_bad "updates blocked: rollback to $RECIPE_BLOCKED incomplete"
     ! state_has unhealthy || doctor_bad "$(state_get unhealthy) recorded as unhealthy"
     ! state_has held || doctor_note "held: $(state_get held)"
+    local paused
+    ! paused="$(backoff_note)" || doctor_note "$paused"
     doctor_paths
     doctor_backups
     # fetch_releases exits on failure: run it in a subshell, keep its result
@@ -581,7 +627,7 @@ require_tools
 cmd="${1:-}"; shift || true
 # -n would be silently ignored here, and these commands write state.
 case "$cmd" in
-    adopt|rollback|unskip|hold|unhold|enable|disable|setup|digest) (( ! DRY_RUN )) || usage_err "$cmd has no --dry-run" ;;
+    adopt|rollback|unskip|hold|unhold|enable|disable|timers|setup|digest) (( ! DRY_RUN )) || usage_err "$cmd has no --dry-run" ;;
 esac
 [[ "$cmd" == status ]] || (( ! JSON )) || usage_err "--json is for status only"
 [[ "$cmd" == adopt || -z "$SOURCE_OPT" ]] || usage_err "--source is for adopt only"
@@ -599,6 +645,8 @@ case "$cmd" in
     hold)       [[ $# -ge 1 && $# -le 2 ]] || usage_err "usage: relrotate hold <app> [reason]"; cmd_hold "$1" "${2:-}" ;;
     unhold)     [[ $# -eq 1 ]] || usage_err "usage: relrotate unhold <app>"; cmd_unhold "$1" ;;
     enable|disable) [[ $# -eq 1 ]] || usage_err "usage: relrotate $cmd <app>"; cmd_timer "$cmd" "$1" ;;
+    timers)     [[ $# -eq 0 || ( $# -eq 1 && "$1" == spread ) ]] || usage_err "usage: relrotate timers [spread]"
+                cmd_timers "${1:-}" ;;
     status)     [[ $# -le 1 ]] || usage_err "usage: relrotate status [app]"; cmd_status "${1:-}" ;;
     doctor)     [[ $# -le 1 ]] || usage_err "usage: relrotate doctor [app]"; cmd_doctor "${1:-}" ;;
     setup)      [[ $# -eq 0 ]] || usage_err "usage: relrotate setup"; cmd_setup ;;

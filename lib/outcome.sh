@@ -11,7 +11,7 @@
 #   outcome_updated                  success: the update is live and healthy
 #   outcome_interrupted_switched     TERM/INT after files started to change
 #   outcome_interrupted_pre          TERM/INT before anything changed
-#   outcome_check_failed REASON      the release check failed (fetch_fail)
+#   outcome_check_failed REASON [RESET]  the release check failed (fetch_fail)
 #   outcome_major_available CUR NEW  a release outside POLICY exists (mail once)
 #   alert_once MARKER MODE KEY SUBJECT BODY [level]   the one "mail once" rule, below
 #   outcome_up_to_date               nothing to install: record "ok"
@@ -372,11 +372,26 @@ outcome_interrupted_pre() {
 # episode is already mailed: other results (a still-unhealthy recheck) may be
 # written in between without starting a new episode. A good check removes it.
 # A lost last-result is logged only; a lost marker costs the dedupe, not the mail (#179).
+# "check-backoff" ("UNTIL_EPOCH FAILURES") pauses update's checks (#259): 4h
+# after the first failure, doubling, at most a day. A rate limit (RESET: when
+# it lifts) waits for that, at most a day, and is not counted. A lost write is
+# logged only: the next run checks again.
 outcome_check_failed() {
-    local reason="$1"
+    local reason="$1" reset="${2:-}" now end failures pause=86400
     state_write last-result "check failed: $reason" || true
+    now="$(date +%s)"
+    read -r _ failures < <(backoff_state)
+    if [[ -n "$reset" ]]; then
+        end="$reset"
+    else
+        failures=$(( failures + 1 ))
+        (( failures > 3 )) || pause=$(( 14400 << (failures - 1) ))
+        end=$(( now + pause ))
+    fi
+    (( end <= now + 86400 )) || end=$(( now + 86400 ))
+    state_write check-backoff "$end $failures" || true
     alert_once check-failed episode "$reason" "release check failed" \
-        "relrotate could not check $APP for new releases: $reason. It retries on every timer run and does not mail again until a check succeeds."
+        "relrotate could not check $APP for new releases: $reason. It tries again after $(date -d "@$end" +%H:%M), then less often (at most once a day) until a check succeeds, and does not mail again until then."
 }
 
 # outcome_major_available CUR NEWEST: mail once per out-of-policy release
