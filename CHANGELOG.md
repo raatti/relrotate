@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.7 (2026-12-14)
+
+- New: `relrotate update APP --policy patch|minor|major` (also with `-n`, and `check`) uses that level instead of the recipe's `POLICY` for one run, so a release outside the policy can be installed without editing the recipe and setting it back. Nothing is written to the recipe; `held`, `MIN_AGE_DAYS`, verification, the health check and rollback apply as usual. The run logs `event=policy-override`, and the `updated` result and mail say `policy=LEVEL, given on the command line`. Other commands, `update-all` included, exit 2. The out-of-policy mail now names the command (#267).
+
 ## 0.4.6 (2026-12-04)
 
 - New: `relrotate timers` lists when each enabled app's timer runs in the 4-hour cycle and marks apps within 10 minutes of each other; `relrotate timers spread` gives each its own evenly spaced minute with a drop-in, `50-spread.conf`. After that, `enable` and `disable` spread again, and `doctor` notes timers that are close together (#260).

@@ -32,6 +32,8 @@
 #   -n, --dry-run          download and verify, but do not install or flip
 #   --json                 status: one JSON array
 #   --source <kind:spec>   adopt: where releases are, e.g. github:owner/repo
+#   --policy <level>       update, check: patch|minor|major instead of the
+#                          recipe's POLICY, this run only; nothing is written
 #   --no-skip              rollback: do not skip the version left
 #   -v, --verbose          debug logging
 #   -h, --help
@@ -39,7 +41,7 @@
 set -Eeuo pipefail
 shopt -s nullglob
 
-RELROTATE_VERSION="0.4.6"
+RELROTATE_VERSION="0.4.7"
 
 # Locations (overridable for tests and non-standard installs)
 LIB_DIR="${RELROTATE_LIB_DIR:-}"
@@ -600,7 +602,7 @@ cmd_update_all() {
 
 usage_err() { log err msg="$1"; usage >&2; exit 2; }
 
-DRY_RUN=0 JSON=0 SOURCE_OPT="" NO_SKIP=0
+DRY_RUN=0 JSON=0 SOURCE_OPT="" POLICY_OPT="" NO_SKIP=0
 args=()
 while (( $# )); do
     case "$1" in
@@ -612,6 +614,9 @@ while (( $# )); do
             [[ $# -ge 2 && "$2" =~ ^(github:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+|(gitea|forgejo):https?://[A-Za-z0-9._:/-]+)$ ]] \
                 || usage_err "--source takes github:owner/repo or gitea:https://host/owner/repo"
             SOURCE_OPT="$2"; shift ;;
+        --policy)
+            [[ $# -ge 2 && "$2" =~ ^(patch|minor|major)$ ]] || usage_err "--policy takes patch, minor or major"
+            POLICY_OPT="$2"; shift ;;
         -h|--help) usage; exit 0 ;;
         --version) echo "relrotate $RELROTATE_VERSION"; exit 0 ;;
         -*) usage_err "unknown option: $1" ;;
@@ -631,6 +636,7 @@ case "$cmd" in
 esac
 [[ "$cmd" == status ]] || (( ! JSON )) || usage_err "--json is for status only"
 [[ "$cmd" == adopt || -z "$SOURCE_OPT" ]] || usage_err "--source is for adopt only"
+[[ "$cmd" == update || "$cmd" == check || -z "$POLICY_OPT" ]] || usage_err "--policy is for update and check only"
 [[ "$cmd" == rollback ]] || (( ! NO_SKIP )) || usage_err "--no-skip is for rollback only"
 case "$cmd" in
     check)      [[ $# -eq 1 ]] || usage_err "usage: relrotate check <app>"; cmd_check "$1" ;;

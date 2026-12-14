@@ -336,11 +336,13 @@ outcome_updated() {
     state_write previous "$OLD_VERSION" || return 1
     state_write installed "$VERSION" || return 1
     marks_clear updated || return 1
-    commit_result "updated $OLD_VERSION -> $VERSION" || return 1
+    local given=""   # --policy: say so where the policy is shown
+    [[ -z "${POLICY_OPT:-}" ]] || given=", given on the command line"
+    commit_result "updated $OLD_VERSION -> $VERSION${given:+ (policy=$POLICY$given)}" || return 1
     layout prune
     log info event=updated from="$OLD_VERSION" to="$VERSION"
     notify "updated $OLD_VERSION -> $VERSION" \
-        "relrotate updated $APP on $(host_name) from $OLD_VERSION to $VERSION (policy=$POLICY, layout=$LAYOUT)." info
+        "relrotate updated $APP on $(host_name) from $OLD_VERSION to $VERSION (policy=$POLICY$given, layout=$LAYOUT)." info
 }
 
 # TERM/INT after the flip started (TXN_PHASE switched): files may be between
@@ -401,7 +403,7 @@ outcome_major_available() {
     local cur="$1" newest="$2"
     log info event=out-of-policy-release version="$newest" installed="$cur" policy="$POLICY"
     alert_once notified key "$newest" "$newest available (outside policy=$POLICY)" \
-        "$APP $newest is out; $cur is installed. relrotate will not install it because POLICY=$POLICY. Read the release notes, then upgrade by hand or raise POLICY in $CONF_DIR/apps.d/$APP.conf." info
+        "$APP $newest is out; $cur is installed. relrotate will not install it because POLICY=$POLICY. Read the release notes, then upgrade by hand: relrotate update $APP --policy major (this run only), or raise POLICY in $CONF_DIR/apps.d/$APP.conf." info
 }
 
 # Nothing to install: a lost "ok" is logged, the run succeeded (#181).

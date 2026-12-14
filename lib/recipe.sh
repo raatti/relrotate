@@ -52,6 +52,11 @@ load_recipe() {
     [[ -n "$SOURCE" ]] || die 2 "$APP: SOURCE is not set"
     [[ -n "$LAYOUT" ]] || die 2 "$APP: LAYOUT is not set"
     case "$POLICY" in patch|minor|major) ;; *) die 2 "$APP: POLICY must be patch|minor|major" ;; esac
+    # --policy (update, check): this run only, nothing is written to the recipe.
+    if [[ -n "${POLICY_OPT:-}" ]]; then
+        log info event=policy-override policy="$POLICY_OPT" recipe_policy="$POLICY"
+        POLICY="$POLICY_OPT"
+    fi
     [[ "$HEALTH_RETRIES" =~ ^[1-9][0-9]*$ ]] || die 2 "$APP: HEALTH_RETRIES must be a whole number, 1 or more"
     [[ "$HEALTH_DELAY" =~ ^[0-9]+(\.[0-9]+)?[smhd]?$ ]] || die 2 "$APP: HEALTH_DELAY must be a sleep duration (5, 2.5, 30s, 1m)"
     [[ "$KEEP" =~ ^[1-9][0-9]*$ ]] || die 2 "$APP: KEEP must be a whole number, 1 or more"

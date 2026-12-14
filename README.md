@@ -79,6 +79,16 @@ every failing run mails). `check` and `update -n` change no state. The reason
 names the cause of a failed request: a rate limit and when it resets, the
 HTTP status, or curl's exit status.
 
+To take one release outside `POLICY` (a mail says when there is one), run
+`relrotate update myapp --policy major` (`patch` and `minor` work too, also
+with `-n` and `check`). It replaces the recipe's `POLICY` for that run only:
+nothing is written to the recipe, so the next run uses `POLICY` again, from
+the new version on. `held`, `MIN_AGE_DAYS`, verification, the health check and
+rollback apply as usual. The run logs `event=policy-override`, and the
+`updated` result and mail say `policy=major, given on the command line`.
+Only `update` and `check` take it; any other command, `update-all` included,
+exits 2.
+
 After a failed check, timer runs of `update` and `update-all` skip the
 release check for 4 hours, then 8, 16 and at most 24, until a check succeeds. A rate limit
 (HTTP 403 or 429 with `x-ratelimit-remaining: 0` or `Retry-After`) is waited
@@ -246,6 +256,9 @@ relrotate check <app>          installed / newest / candidate, changes nothing
 relrotate update <app>         what the timer runs
 relrotate update -n <app>      dry run: download and verify only; no state
                                change, no mail
+relrotate update <app> --policy LEVEL
+                               patch, minor or major instead of the recipe's
+                               POLICY, this run only (also with -n and check)
 relrotate rollback <app>       back to the previous version; skips the
                                rolled-back version until a newer one appears;
                                retries a rollback left incomplete

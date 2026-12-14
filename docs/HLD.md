@@ -1,7 +1,7 @@
 # relrotate: high-level design
 
 This document gives a new maintainer or an ops reviewer the whole picture in
-about fifteen minutes, before they read code. It describes relrotate 0.4.6
+about fifteen minutes, before they read code. It describes relrotate 0.4.7
 (see [CHANGELOG.md](../CHANGELOG.md)).
 What the tool does for its users is in [README.md](../README.md). This
 document explains how the parts fit together and why they are built that way.
@@ -705,6 +705,7 @@ a user's `override.conf` sorts after it and wins (#260).
 | `status [app]`, `status --json` | One line per app with flags: `INCOMPLETE`, `UNHEALTHY`, `MAINTENANCE`, `HELD`, `CHECK-FAILED`, `SKIP`, `WAITING`, and "release checks paused until". |
 | `doctor [app]` | Checks recipes, the newest release's assets, paths, keyrings, notifications, file owners and modes. Changes nothing. Exit 1 on any FAIL. |
 | `check <app>`, `update -n <app>` | See what would happen; the dry run downloads and verifies only. |
+| `update <app> --policy LEVEL`, `check <app> --policy LEVEL` | Use `patch`, `minor` or `major` instead of the recipe's `POLICY` for this one run; nothing is written. Logs `event=policy-override`. Any other command, `update-all` included, exits 2. |
 | `hold <app> [reason]`, `unhold <app>` | Freeze an app on its version. Rollback and adopt still work. |
 | `rollback [--no-skip] <app>` | Back to `previous`, skipping the version left; retries an incomplete rollback; leaves the maintenance page. |
 | `unskip <app>` | Allow a skipped version again. |

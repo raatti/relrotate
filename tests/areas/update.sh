@@ -38,6 +38,30 @@ check "mail: 2.0.0 out of policy" grep -q '2.0.0 available' "$T/log/mail"
 check "second run is a no-op" "$RR" update web
 check "out-of-policy mail sent only once" test "$(grep -c '2.0.0 available' "$T/log/mail")" = 1
 
+section "--policy: one run, recipe untouched (#267)"
+reset_logs; web_install_old; web_recipe minor api-digest
+cp "$T/etc/apps.d/web.conf" "$T/web.conf.orig"
+got="$("$RR" check web --policy major 2>/dev/null | awk '$1=="candidate"{print $2}')"
+check "check --policy major reports 2.0.0 (got $got)" test "$got" = 2.0.0
+got="$("$RR" check web 2>/dev/null | awk '$1=="candidate"{print $2}')"
+check "check without it keeps the recipe POLICY (got $got)" test "$got" = 1.3.0
+check "dry run with --policy major: nothing installed" bash -c "'$RR' update -n web --policy major 2>/dev/null && test \"\$(readlink '$T/www/demo')\" = '$T/www/demo-releases/1.2.3'"
+out="$("$RR" update web --policy major 2>&1)"; rc=$?
+check "update --policy major exits 0 (got $rc)" test "$rc" = 0
+check "  installs 2.0.0, outside POLICY=minor" test "$(readlink "$T/www/demo")" = "$T/www/demo-releases/2.0.0"
+check "  logs the override once" test "$(grep -c 'event=policy-override policy=major recipe_policy=minor' <<<"$out")" = 1
+check "  last-result says where the policy came from" grep -q 'updated 1.2.3 -> 2.0.0 (policy=major, given on the command line)' "$T/state/web/last-result"
+check "  mail says where the policy came from" grep -q '(policy=major, given on the command line, layout=' "$T/log/mail"
+check "  the recipe is unchanged" cmp -s "$T/etc/apps.d/web.conf" "$T/web.conf.orig"
+out="$("$RR" update web 2>&1)"
+check "next run without it: recipe POLICY again, no override" bash -c "! grep -q policy-override <<<\"\$1\" && grep -q 'policy=minor' <<<\"\$1\"" _ "$out"
+reset_logs; web_install_old; web_recipe major api-digest
+out="$("$RR" update -n web --policy patch 2>&1)"
+check "--policy wins over the recipe's own POLICY" grep -q 'event=policy-override policy=patch recipe_policy=major' <<<"$out"
+reset_logs; web_install_old; web_recipe minor api-digest
+"$RR" update web >/dev/null 2>&1
+check "out-of-policy mail names the one-off command" grep -q 'relrotate update web --policy major' "$T/log/mail"
+
 section "dry run changes nothing"
 reset_logs; web_install_old; web_recipe minor api-digest
 check "dry run exits 0" "$RR" update -n web
