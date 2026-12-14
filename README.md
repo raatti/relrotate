@@ -57,6 +57,11 @@ policy for the registry in `/etc/containers/policy.json` (see
 ## Versions and policy
 
 `POLICY=patch` stays within X.Y, `minor` within X, `major` takes anything.
+The value comes from the recipe's `POLICY`, else `POLICY` in
+`/etc/relrotate/relrotate.conf` (the default for every app on the host), else
+`minor`; `doctor` says which (`policy=minor (relrotate.conf)`). A recipe that
+should follow the host setting has no `POLICY` line: `adopt` writes it
+commented out, and so do the shipped examples that want `minor`.
 Below 1.0 semver treats a minor bump as breaking, so for `0.x` versions
 `minor` behaves like `patch` (0.19.0 -> 0.19.2, not 0.20.0). Two-part
 versions (Jellyfin's 12.4) count as 12.4.0, and date versions work the
@@ -300,6 +305,8 @@ relrotate update-all           update every app, then send the summary (see
 ```
 
 `status` shows flags before `last=`: `INCOMPLETE(...)`, `UNHEALTHY(v)`,
+`UNHEALTHY-TRIED(v)` (an update to v failed from an unhealthy version; timer
+runs do not try v again, see "Recipe reference"),
 `MAINTENANCE(v)` (a failed security release, see below),
 `HELD(reason)`, `CHECK-FAILED` (the last release check failed; `last-check`
 is the time of the last good one), `release checks paused until <local time>`
@@ -329,7 +336,7 @@ single quotes so relrotate expands them, not the shell.
 | `CHECKSUM_ASSET` | `<asset>.sha256` for `sha256-sidecar`; none for `checksums-file` | `checksums-file` requires it (a recipe error without it) |
 | `CHECKSUM_SIG_ASSET` | | `checksums-file` only: a detached signature of the checksum file (`SHA256SUMS.asc`), checked with gpgv against `GPG_KEYRING` before the hash; for projects that sign only their checksum file |
 | `GPG_SIG_ASSET`, `GPG_KEYRING` | `<asset>.asc` | for `gpg` (checked with gpgv); `GPG_KEYRING` is required for `gpg` and for `checksums-file` with `CHECKSUM_SIG_ASSET`, and must be an absolute path (a recipe error without it); any key in it is accepted, so use one keyring per app |
-| `POLICY` | `minor` | `patch`: same X.Y; `minor`: same X; `major`: anything |
+| `POLICY` | `minor` (or the global value) | `patch`: same X.Y; `minor`: same X; `major`: anything |
 | `MAJOR_ACTION` | `mail` | `mail` or `ignore` for out-of-policy releases |
 | `MIN_AGE_DAYS` | 0 (or the global value) | install a release only once it is this many days old; a younger one waits (`status`: `WAITING`) and an older eligible one may install meanwhile. A release with no publish date waits |
 | `LAYOUT` | | `symlink`, `binary`, `container` |
@@ -348,10 +355,13 @@ single quotes so relrotate expands them, not the shell.
 | `HEALTH_URL` | | checked with curl; else `healthcheck()`; else `is-active` |
 | `BACKUP_DIR`, `BACKUP_KEEP` | state dir`/backups`, 5 | where the backup helpers write, and how many backups per name they keep |
 | `HEALTH_RETRIES`, `HEALTH_DELAY` | 5, 3 | retries (1 or more) and the pause between them (`sleep` syntax: `3`, `2.5`, `30s`, `1m`); validated |
+| `ROLLBACK` | `yes` | `no`: a failure after the flip (`post_flip`, restart, health check) is not rolled back; the new version stays, marked unhealthy; see "An app that cannot roll back" |
 | `ON_SECURITY_FAILURE` | `rollback` | `maintenance` (symlink layout only): a security release that fails after the flip is not rolled back; see "A security release that fails" |
 | `SECURITY_REGEX` | `(?i)\bsecurity\b\|CVE-[0-9]{4}-[0-9]+` | jq regex on the release notes that marks a release as a security release |
 
-Global settings (`/etc/relrotate/relrotate.conf`): `GITHUB_TOKEN_FILE` and
+Global settings (`/etc/relrotate/relrotate.conf`): `POLICY` is the default
+for recipes that do not set their own (an invalid value exits 2).
+`GITHUB_TOKEN_FILE` and
 `GITEA_TOKEN_FILE` hold API tokens. A token is never sent over `http://`,
 and a token file that is set but unreadable is an error. The one Gitea
 token (`forgejo:` sources too) goes to every Gitea host a recipe names, unless `GITEA_TOKEN_HOSTS`
@@ -432,6 +442,48 @@ release is still installed, and its own health check decides. When the
 check passes, relrotate records "healthy again" and mails once. A
 successful update or rollback, or `adopt`, clears the mark. A rollback whose
 health check passes but whose hook failed is reported "with problems".
+
+An update is also checked from the other side. Before it changes anything,
+relrotate checks the live version once (one attempt, no delay; not for a dry
+run, not when there is nothing to install, not under the maintenance page).
+If that fails, it logs `event=baseline-unhealthy`, marks the live version
+unhealthy and updates anyway, since a new release can fix the app's own fault.
+When that update fails and the old version is still unhealthy, the cause is
+probably outside the release (host, config, dependencies), so the mail is
+"X not verified: OLD already unhealthy" instead of "FAILED X and ROLLBACK
+FAILED", and `last-result` says `not verified: X (REASON; OLD already unhealthy)`. X is
+recorded in the state file `unhealthy-tried`. While `unhealthy` stays set, a
+timer run does not try X again: it logs `event=unhealthy-baseline-skip`, exits
+1 and sends no mail. A newer release, a passing recheck ("healthy again") or
+`relrotate update <app>` by hand tries again. A successful update or rollback,
+a passing recheck or `adopt` clears `unhealthy-tried` with `unhealthy`. From a
+healthy version a failed update with an unhealthy revert is reported as before.
+
+### An app that cannot roll back
+
+Some apps change their data when the new version first starts (a database
+migration that has no way back), so putting the old version back would break
+them. Set `ROLLBACK=no` (`yes` is the default, anything else is a recipe
+error, exit 2). A failure *after* the flip, in `post_flip`, the restart or the
+health check, is then not reverted:
+
+- The new version stays live and is recorded as installed, the old one as
+  previous, and it is marked `unhealthy` (`status` shows `UNHEALTHY(<version>)`).
+- `last-result` says `UNHEALTHY: <version> selected, <reason>; no automatic
+  rollback (ROLLBACK=no)`, and one alert, "<version> needs attention
+  (ROLLBACK=no)", goes out.
+- Every timer run checks it again (see above) and mails "healthy again" once it
+  passes. A newer release is still tried.
+- `relrotate rollback <app>` still puts the old version back, by hand.
+- A flip that stops half-way is not a failed update: no hook has run yet. It
+  is handled as always: reverted, and updates blocked when that fails.
+- With `ON_SECURITY_FAILURE=maintenance` too, `ROLLBACK=no` wins: no
+  maintenance page, the failed release stays live. `doctor` notes it.
+
+A recipe should never check `RELROTATE_VERSION` or replace relrotate's
+internal functions (`fail_after_flip`, `revert_to` and so on): they change
+between releases. If you need relrotate to behave differently, a supported
+recipe setting is the way; ask for one.
 
 ### A security release that fails
 

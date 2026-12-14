@@ -158,4 +158,95 @@ check "update fails" test "$(rc_of "$RR" update web)" = 1
 check "  rolled back, old version marked unhealthy" bash -c "test \"\$(readlink '$T/www/demo')\" = '$T/www/demo-releases/1.2.3' && test \"\$(cat '$T/state/web/unhealthy')\" = 1.2.3"
 rm -f "$T/unhealthy"
 
+section "an update from an already-unhealthy version (#266)"
+# The health stub fails everywhere while $T/unhealthy exists, the baseline check included.
+reset_logs; web_install_old; web_recipe minor api-digest; touch "$T/unhealthy"
+check "no mark yet, baseline fails and so does 1.3.0: exit 1" test "$(rc_of "$RR" update web)" = 1
+check "  baseline marked unhealthy, 1.3.0 recorded as tried" test "$(cat "$T/state/web/unhealthy"):$(cat "$T/state/web/unhealthy-tried")" = 1.2.3:1.3.0
+check "  last-result: not verified, baseline already unhealthy" test "$(cat "$T/state/web/last-result")" = "not verified: 1.3.0 (health check failed; 1.2.3 already unhealthy)"
+check "  alert says the baseline was already unhealthy" grep -q '1.3.0 not verified: 1.2.3 already unhealthy' "$T/log/mail"
+check "  alert body: probably outside the release" grep -q 'was already failing its health check before this attempt, so the cause is probably outside the release' "$T/log/mail"
+check "  not the ROLLBACK FAILED alert" bash -c "! grep -q 'ROLLBACK FAILED' '$T/log/mail'"
+check "  status shows UNHEALTHY-TRIED" bash -c "'$RR' status web | sed 's/ last=.*//' | grep -q 'UNHEALTHY(1.2.3) UNHEALTHY-TRIED(1.3.0)'"
+check "  status --json has unhealthy_tried" test "$("$RR" status --json web | jq -r '.[0].unhealthy_tried')" = 1.3.0
+
+rm -f "$T/log/mail" "$T/log/systemctl"
+out="$(INVOCATION_ID=t "$RR" update web 2>&1)" && rc=0 || rc=$?
+check "a timer run, same conditions: exit 1" test "$rc" = 1
+check "  logs why, no update started" bash -c "grep -q 'event=unhealthy-baseline-skip.*version=1.3.0' <<<\"\$1\" && ! grep -q 'event=update-start' <<<\"\$1\"" _ "$out"
+check "  nothing flipped or restarted" bash -c "! grep -q restart '$T/log/systemctl' && test \"\$(readlink '$T/www/demo')\" = '$T/www/demo-releases/1.2.3'"
+check "  no new mail" test ! -s "$T/log/mail"
+
+out="$("$RR" update web 2>&1)" && rc=0 || rc=$?
+check "by hand it tries again (fails again, exit 1)" bash -c "[[ $rc == 1 ]] && grep -q 'event=update-start.*to=1.3.0' <<<\"\$1\"" _ "$out"
+
+jq '. + [(.[] | select(.tag_name == "v1.3.0") | .tag_name = "v1.3.1" | .assets[0].name = "demo-1.3.1.tar.gz")]' "$T/releases.json" > "$T/rel-newer.json"
+out="$(INVOCATION_ID=t STUB_RELEASES="$T/rel-newer.json" "$RR" update web 2>&1)" || true
+check "a newer candidate: a timer run tries it" grep -q 'event=update-start.*to=1.3.1' <<<"$out"
+
+rm -f "$T/unhealthy" "$T/log/mail"
+check "the recheck passes: a timer run updates, unhealthy-tried gone" bash -c "INVOCATION_ID=t '$RR' update web >/dev/null 2>&1 && test \"\$(cat '$T/state/web/installed')\" = 1.3.0 && test ! -e '$T/state/web/unhealthy' && test ! -e '$T/state/web/unhealthy-tried'"
+
+# A healthy baseline: the same alert as before.
+reset_logs; web_install_old; web_recipe minor api-digest
+cat >> "$T/etc/apps.d/web.conf" <<EOF
+healthcheck() { local n; n=\$(cat "$T/hc" 2>/dev/null || echo 0); echo \$((n + 1)) > "$T/hc"; (( n == 0 )); }
+EOF
+rm -f "$T/hc"
+check "healthy baseline, 1.3.0 and the rollback fail: exit 1" test "$(rc_of "$RR" update web)" = 1
+check "  the alert is FAILED and ROLLBACK FAILED, as before" grep -q 'FAILED 1.3.0 and ROLLBACK FAILED' "$T/log/mail"
+check "  last-result as before" grep -q '^failed 1.3.0 (.*), ROLLBACK ALSO FAILED' "$T/state/web/last-result"
+check "  no unhealthy-tried" test ! -e "$T/state/web/unhealthy-tried"
+rm -f "$T/hc"
+
+# A dry run does not check the baseline.
+reset_logs; web_install_old; web_recipe minor api-digest; touch "$T/unhealthy"
+"$RR" update --dry-run web >/dev/null 2>&1 || true
+check "a dry run writes no unhealthy mark" test ! -e "$T/state/web/unhealthy"
+rm -f "$T/unhealthy"
+
+section "ROLLBACK=no: a failed update stays live, marked unhealthy (#274)"
+# rn_recipe EXTRA: ROLLBACK=no; healthy only on 1.2.3, so the baseline check passes and 1.3.0 fails.
+rn_recipe() {
+    reset_logs; rm -f "$T/on_rollback"; web_install_old; web_recipe minor api-digest
+    cat >> "$T/etc/apps.d/web.conf" <<EOF
+ROLLBACK=no
+healthcheck() { [[ "\$(cat "\$TARGET/VERSION")" == "demo 1.2.3" ]]; }
+$1
+EOF
+}
+# rn_stays REASON: 1.3.0 is live and recorded, marked unhealthy, one alert, no revert.
+rn_stays() {
+    check "$1: update exits 1" test "$(rc_of "$RR" update web)" = 1
+    check "  stays on 1.3.0, no revert hook" bash -c "test \"\$(readlink '$T/www/demo')\" = '$T/www/demo-releases/1.3.0' && test ! -e '$T/on_rollback'"
+    check "  installed=1.3.0 previous=1.2.3 unhealthy=1.3.0, nothing skipped" bash -c "test \"\$(cat '$T/state/web/installed'):\$(cat '$T/state/web/previous'):\$(cat '$T/state/web/unhealthy')\" = 1.3.0:1.2.3:1.3.0 && test ! -e '$T/state/web/skip'"
+    check "  last-result" test "$(cat "$T/state/web/last-result")" = "UNHEALTHY: 1.3.0 selected, $1; no automatic rollback (ROLLBACK=no)"
+    check "  one alert" test "$(grep -c '1.3.0 needs attention (ROLLBACK=no)' "$T/log/mail")" = 1
+}
+rn_recipe "on_rollback() { touch '$T/on_rollback'; }"
+rn_stays "health check failed"
+check "  status shows UNHEALTHY(1.3.0)" bash -c "'$RR' status web | grep -q 'UNHEALTHY(1.3.0)'"
+rm -f "$T/log/mail"
+out="$(INVOCATION_ID=t "$RR" update web 2>&1)" && rc=0 || rc=$?
+check "a timer run rechecks: still unhealthy, exit 1, no new alert, no new install" bash -c "[[ $rc == 1 ]] && grep -q 'event=still-unhealthy version=1.3.0' <<<\"\$1\" && ! grep -q 'event=update-start' <<<\"\$1\" && grep -q '^still UNHEALTHY: 1.3.0' '$T/state/web/last-result' && test ! -s '$T/log/mail'" _ "$out"
+check "manual rollback still works" bash -c "'$RR' rollback web >/dev/null 2>&1 && test \"\$(readlink '$T/www/demo')\" = '$T/www/demo-releases/1.2.3' && test ! -e '$T/state/web/unhealthy'"
+rn_recipe 'post_flip() { return 1; }'; rn_stays "post_flip hook failed"
+rn_recipe ''; : > "$T/fail-restart"; rn_stays "restart failed"
+rn_recipe ''; rm -f "$T/state/web/unhealthy"; "$RR" update web >/dev/null 2>&1 || true
+sed -i '/^healthcheck/d' "$T/etc/apps.d/web.conf"
+check "a recheck that passes clears the mark" bash -c "'$RR' update web >/dev/null 2>&1; test ! -e '$T/state/web/unhealthy' && grep -q 'healthy again' '$T/state/web/last-result'"
+rn_recipe ''; mkdir -p "$T/state/web"; echo 9.9 > "$T/state/web/unhealthy-tried"; "$RR" update web >/dev/null 2>&1 || true
+check "an earlier baseline's unhealthy-tried does not stay" test ! -e "$T/state/web/unhealthy-tried"
+rn_recipe ''; sed -i '/^healthcheck/d' "$T/etc/apps.d/web.conf"
+check "a healthy update with ROLLBACK=no is as always" bash -c "'$RR' update web >/dev/null 2>&1 && grep -qx 'updated 1.2.3 -> 1.3.0' '$T/state/web/last-result' && test ! -e '$T/state/web/unhealthy'"
+
+section "ROLLBACK=no: a flip that stops half-way still blocks (#274)"
+rn_recipe ''
+# shellcheck disable=SC2016  # written into the recipe literally
+echo 'layout_symlink_flip() { flip_symlink "$RELEASES_DIR/$VERSION"; return 2; }; layout_symlink_revert() { return 2; }' >> "$T/etc/apps.d/web.conf"
+check "update exits 1" test "$(rc_of "$RR" update web)" = 1
+check "  updates blocked until a rollback" test "$(cat "$T/state/web/incomplete")" = 1.2.3
+check "  ROLLBACK INCOMPLETE, no ROLLBACK=no alert, no unhealthy mark" bash -c "grep -q 'ROLLBACK INCOMPLETE' '$T/state/web/last-result' && ! grep -q 'ROLLBACK=no' '$T/log/mail' && test ! -e '$T/state/web/unhealthy'"
+check "  the next update refuses" test "$(rc_of "$RR" update web)" = 1
+
 harness_report

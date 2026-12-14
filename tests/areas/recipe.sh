@@ -33,4 +33,45 @@ out="$("$RR" doctor web 2>&1)" || true
 check "unknown and blocked together: doctor reports both" bash -c "grep -qF 'FAIL  installed version unknown; run: relrotate adopt web <version>' <<<\"\$1\" && grep -qF 'FAIL  updates blocked: rollback to 1.2.3 incomplete' <<<\"\$1\"" _ "$out"
 web_recipe minor api-digest
 
+section "ROLLBACK is yes or no (#274)"
+web_recipe minor api-digest
+check "the default is yes: the recipe loads without it" test "$(rc_of "$RR" check web)" != 2
+for v in yes no; do
+    web_recipe minor api-digest; echo "ROLLBACK=$v" >> "$T/etc/apps.d/web.conf"
+    check "ROLLBACK=$v loads" test "$(rc_of "$RR" check web)" != 2
+done
+web_recipe minor api-digest; echo 'ROLLBACK=maybe' >> "$T/etc/apps.d/web.conf"
+check "ROLLBACK=maybe: exit 2" test "$(rc_of "$RR" check web)" = 2
+check "  with that message" bash -c "'$RR' check web 2>&1 | grep -q 'web: ROLLBACK must be yes or no'"
+check "  doctor says the recipe does not load" bash -c "'$RR' doctor web 2>&1 | grep -q 'FAIL  recipe does not load: .*ROLLBACK must be yes or no'"
+
+section "POLICY: recipe, then relrotate.conf, then minor (#277)"
+cp "$T/etc/relrotate.conf" "$T/etc/relrotate.conf.bak"
+pol_cand() { "$RR" check web "$@" 2>/dev/null | awk '$1=="candidate"{print $2}'; }
+pol_doctor() { "$RR" doctor web 2>&1 | grep -o 'policy=[a-z]* ([a-z.]*)' || true; }
+web_recipe minor api-digest; sed -i '/^POLICY=/d' "$T/etc/apps.d/web.conf"; web_install_old
+sed -i '/^POLICY=/d' "$T/etc/relrotate.conf"
+check "no POLICY in recipe or conf: minor (1.3.0, not 2.0.0)" test "$(pol_cand)" = 1.3.0
+check "  doctor says policy=minor (default)" test "$(pol_doctor)" = "policy=minor (default)"
+echo 'POLICY=major' >> "$T/etc/relrotate.conf"
+check "conf major, no recipe POLICY: major (2.0.0)" test "$(pol_cand)" = 2.0.0
+check "  doctor says policy=major (relrotate.conf)" test "$(pol_doctor)" = "policy=major (relrotate.conf)"
+web_recipe patch api-digest
+check "recipe patch wins over conf major" test "$(pol_cand)" = 1.2.4
+check "  doctor says policy=patch (recipe)" test "$(pol_doctor)" = "policy=patch (recipe)"
+web_recipe minor api-digest; echo 'POLICY=patch' >> "$T/etc/relrotate.conf"
+check "recipe minor wins over conf patch (1.3.0)" test "$(pol_cand)" = 1.3.0
+sed -i '/^POLICY=/d' "$T/etc/relrotate.conf"; echo 'POLICY=patch' >> "$T/etc/relrotate.conf"
+check "--policy major wins over the recipe and the conf" test "$(pol_cand --policy major)" = 2.0.0
+web_recipe minor api-digest; sed -i '/^POLICY=/d' "$T/etc/apps.d/web.conf"
+check "--policy major wins over the conf, no recipe POLICY" test "$(pol_cand --policy major)" = 2.0.0
+sed -i '/^POLICY=/d' "$T/etc/relrotate.conf"; echo 'POLICY=sometimes' >> "$T/etc/relrotate.conf"
+check "invalid POLICY in relrotate.conf: exit 2" test "$(rc_of "$RR" check web)" = 2
+check "  with that message" bash -c "'$RR' check web 2>&1 | grep -q 'POLICY in relrotate.conf must be patch|minor|major'"
+web_recipe minor api-digest; sed -i 's/^POLICY=.*/POLICY=sometimes/' "$T/etc/apps.d/web.conf"; cp "$T/etc/relrotate.conf.bak" "$T/etc/relrotate.conf"
+check "invalid recipe POLICY still exit 2" test "$(rc_of "$RR" check web)" = 2
+web_recipe minor api-digest; sed -i 's/^POLICY=.*/POLICY=/' "$T/etc/apps.d/web.conf"
+check "  an empty recipe POLICY too" test "$(rc_of "$RR" check web)" = 2
+cp "$T/etc/relrotate.conf.bak" "$T/etc/relrotate.conf"
+
 harness_report

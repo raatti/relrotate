@@ -24,6 +24,9 @@
 #   unhealthy        a live version whose health check failed; every update
 #                    run checks it again (not under maintenance) and never
 #                    records plain "ok"
+#   unhealthy-tried  the candidate that failed from an already-unhealthy live
+#                    version: timer runs do not try it again while "unhealthy"
+#                    is set; cleared with it (#266)
 #   failed-notified  "VERSION REASON" of the last alert for a failure before
 #                    the install: one alert per version and reason
 #   skip             a version a manual rollback left; updates do not install it
@@ -36,16 +39,19 @@
 #   rolled-back  a manual rollback switched; set_health records "unhealthy"
 #   reverted     an automatic revert made the old version live again (not when
 #                incomplete or nothing switched); the next maintenance alerts
+#   kept         ROLLBACK=no: a failed update stays live; the caller then
+#                writes "unhealthy" for it (outcome_update_kept)
 #   adopted      the admin vouches for the files: every failure is history
 #   history      adopt read the host, which agrees with the state and nothing
 #                is marked: only the alert key of a past failure goes
 #   unskip       relrotate unskip, or a newer release than the skipped one
 marks_clear() {
     case "$1" in
-        updated)     state_remove unhealthy failed-notified maintenance ;;
+        updated)     state_remove unhealthy unhealthy-tried failed-notified maintenance ;;
         rolled-back) state_remove incomplete failed-notified maintenance ;;
         reverted)    state_remove failed-notified maintenance ;;
-        adopted)     state_remove incomplete unhealthy failed-notified maintenance ;;
+        kept)        state_remove unhealthy-tried failed-notified maintenance ;;
+        adopted)     state_remove incomplete unhealthy unhealthy-tried failed-notified maintenance ;;
         history)     state_remove failed-notified ;;
         unskip)      state_remove skip ;;
         *) echo "marks_clear: unknown event: $1" >&2; return 2 ;;

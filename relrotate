@@ -41,7 +41,7 @@
 set -Eeuo pipefail
 shopt -s nullglob
 
-RELROTATE_VERSION="0.4.7"
+RELROTATE_VERSION="0.4.8"
 
 # Locations (overridable for tests and non-standard installs)
 LIB_DIR="${RELROTATE_LIB_DIR:-}"
@@ -131,6 +131,7 @@ cmd_update() {
     # record follows what runs; while it fails, nothing records plain "ok".
     # Not under maintenance (maint_blocks_ok).
     local still_unhealthy=0 recovered=0
+    BASELINE_UNHEALTHY=0   # read by outcome_update_reverted (#266)
     if state_has unhealthy && ! maint_blocks_ok && (( ! DRY_RUN )); then
         run_healthcheck
         # A plain statement, so a failed state write still stops the run.
@@ -177,6 +178,30 @@ cmd_update() {
         (( DRY_RUN || recovered )) || outcome_up_to_date
         return 0
     fi
+    # The same candidate already failed from this unhealthy baseline: the cause
+    # is probably not the release, so a timer run does not try it again (#266).
+    # By hand, a newer candidate or a passing recheck, it does.
+    if (( ! DRY_RUN && still_unhealthy )) && [[ -n "${INVOCATION_ID:-}" ]] \
+        && [[ "$(state_get unhealthy-tried)" == "$cand" ]]; then
+        log info event=unhealthy-baseline-skip version="$cand"
+        return 1
+    fi
+    # Before anything changes, check the live version once (one attempt, no
+    # delay), so a failed update can say the baseline was already failing. The
+    # update goes on either way. Not when the recheck above just ran, nor
+    # under the maintenance page (what is live is not the recorded version).
+    if (( ! DRY_RUN && ! still_unhealthy && ! recovered )) && ! maint_blocks_ok; then
+        local retries="$HEALTH_RETRIES" delay="$HEALTH_DELAY"
+        HEALTH_RETRIES=1 HEALTH_DELAY=0
+        run_healthcheck
+        HEALTH_RETRIES="$retries" HEALTH_DELAY="$delay"
+        if (( ! HEALTHY )); then
+            log err event=baseline-unhealthy version="$cur"
+            state_write unhealthy "$cur" || true   # bookkeeping: logged, the update goes on
+            still_unhealthy=1
+        fi
+    fi
+    BASELINE_UNHEALTHY="$still_unhealthy"
     VERSION="$cand"
     TAG="$(tag_for_version "$VERSION")"
     transaction_apply
@@ -350,13 +375,13 @@ setup_notifications() {
 status_json() {
     local STATE_DIR="$STATE_ROOT/$1" f
     local -a args=(--arg app "$1")
-    for f in installed previous last-check last-result incomplete maintenance unhealthy held skip check-failed check-backoff waiting; do
+    for f in installed previous last-check last-result incomplete maintenance unhealthy unhealthy-tried held skip check-failed check-backoff waiting; do
         if state_has "$f"; then args+=(--arg "${f//-/_}" "$(state_get "$f")")
         else args+=(--argjson "${f//-/_}" null); fi
     done
     jq -nc "${args[@]}" '{app: $app, installed: $installed, previous: $previous,
         last_check: $last_check, last_result: $last_result, incomplete: $incomplete,
-        maintenance: $maintenance, unhealthy: $unhealthy, held: $held, skip: $skip, check_failed: $check_failed,
+        maintenance: $maintenance, unhealthy: $unhealthy, unhealthy_tried: $unhealthy_tried, held: $held, skip: $skip, check_failed: $check_failed,
         check_backoff: $check_backoff, waiting: $waiting}'
 }
 
@@ -380,6 +405,7 @@ cmd_status() {
             ([ (select(.incomplete) | "INCOMPLETE(rollback to \(.incomplete))"),
                (select(.maintenance) | "MAINTENANCE(\(.maintenance))"),
                (select(.unhealthy) | "UNHEALTHY(\(.unhealthy))"),
+               (select(.unhealthy_tried) | "UNHEALTHY-TRIED(\(.unhealthy_tried))"),
                (select(.held) | "HELD(\(.held))"),
                (select(.check_failed) | "CHECK-FAILED"),
                (select($paused != "") | $paused),
@@ -478,8 +504,10 @@ doctor_app() {
         doctor_bad "recipe does not load: $err"; exit 1
     fi
     load_recipe "$1"
-    doctor_ok "recipe loads (layout=$LAYOUT, policy=$POLICY)"
+    doctor_ok "recipe loads (layout=$LAYOUT, policy=$POLICY ($RECIPE_POLICY_SOURCE))"
     doctor_perm recipe "$CONF_DIR/apps.d/$APP.conf"
+    [[ "$ROLLBACK" != no || "$ON_SECURITY_FAILURE" != maintenance ]] \
+        || doctor_note "ROLLBACK=no with ON_SECURITY_FAILURE=maintenance: ROLLBACK=no wins, a failed security release stays live and unhealthy, no maintenance page"
     local t
     for t in "$GITHUB_TOKEN_FILE" "$GITEA_TOKEN_FILE"; do
         [[ -z "$t" || " $DOCTOR_TOKENS " == *" $t "* ]] || doctor_perm "token file" "$t" secret

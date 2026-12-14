@@ -16,6 +16,9 @@ CURL="${RELROTATE_CURL:-curl}"
 MAIL_TO="" MAIL_FROM="" GITHUB_TOKEN_FILE="" GITEA_TOKEN_FILE="" GITEA_TOKEN_HOSTS="" CURL_OPTS=()
 # shellcheck disable=SC2034  # MIN_AGE_DAYS: recipe default, read in source.sh
 NOTIFY=() NOTIFY_POLICY="each" MIN_AGE_DAYS=0
+# POLICY: set by relrotate.conf; load_recipe makes it the recipe default
+# shellcheck disable=SC2034  # POLICY_SOURCE: read in relrotate (doctor)
+POLICY="" POLICY_DEFAULT="minor" POLICY_SOURCE=default
 MAIL_TO_DEFAULT=0   # 1: MAIL_TO is root only because the config names nobody
 
 # One key=value line per event: easy to read in the journal, easy to parse in
@@ -49,10 +52,19 @@ die() {
 
 load_global_conf() {
     local conf="$CONF_DIR/relrotate.conf"
+    POLICY=""
     if [[ -r "$conf" ]]; then
         # shellcheck disable=SC1090
         . "$conf"
     fi
+    # The host-wide default for recipes that do not set POLICY: relrotate.conf, else minor.
+    # shellcheck disable=SC2034  # POLICY_SOURCE: read in recipe.sh
+    if [[ -n "$POLICY" ]]; then
+        POLICY_DEFAULT="$POLICY" POLICY_SOURCE=relrotate.conf
+    else
+        POLICY_DEFAULT=minor POLICY_SOURCE=default
+    fi
+    case "$POLICY_DEFAULT" in patch|minor|major) ;; *) die 2 "POLICY in relrotate.conf must be patch|minor|major" ;; esac
     # Here, so every reader sees the effective value: empty is root, none is no mail.
     # shellcheck disable=SC2034  # MAIL_TO_DEFAULT: read in relrotate (setup, doctor)
     case "${MAIL_TO:-}" in

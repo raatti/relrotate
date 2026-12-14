@@ -42,6 +42,7 @@ touch "$T/upd/systemd/capp-update.timer" "$T/upd/systemd/capp-update.service" "$
 echo "15 4 * * * root /usr/local/sbin/update-capp" > "$T/upd/cron.d/nightly"
 out="$(adopt_out --source github:example/demo capp)"
 check "quadlet: recipe written" test -s "$T/etc/apps.d/capp.conf"
+check "  no active POLICY line; the commented one points at relrotate.conf (#277)" bash -c "! grep -q '^POLICY' '$T/etc/apps.d/capp.conf' && grep -qx '#POLICY=\"minor\"   # default from relrotate.conf' '$T/etc/apps.d/capp.conf'"
 check "  container layout, quadlet path, image template, service" bash -c "
     grep -qx 'LAYOUT=container' '$T/etc/apps.d/capp.conf' &&
     grep -qx \"QUADLET='$T/qd/capp.container'\" '$T/etc/apps.d/capp.conf' &&

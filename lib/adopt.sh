@@ -145,7 +145,7 @@ adopt_write_recipe() {
     elif [[ -n "$SOURCE_OPT" ]]; then
         printf '%s\n' '# shellcheck shell=bash disable=SC2034,SC2016,SC2153' \
             "# $APP: written by 'relrotate adopt' on $(date +%F) from what the host showed. Check every line." \
-            "SOURCE=$SOURCE_OPT" 'POLICY="minor"' > "$new" || die 1 "cannot write $new"
+            "SOURCE=$SOURCE_OPT" '#POLICY="minor"   # default from relrotate.conf' > "$new" || die 1 "cannot write $new"
     else
         die 2 "$APP: no shipped example for it; say where its releases are: relrotate adopt --source github:owner/repo $APP"
     fi

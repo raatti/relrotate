@@ -6,6 +6,7 @@
 #   pre_install_serving REASON       what serves then (OLD_VERSION or the maintenance page)
 #   outcome_already_live             stage found VERSION live, state behind
 #   outcome_update_reverted REASON   after revert_to, for a failed update
+#   outcome_update_kept REASON       ROLLBACK=no: a failed update stays live, marked unhealthy
 #   outcome_rollback                 after revert_to, for relrotate rollback
 #   outcome_recheck                  the unhealthy-version recheck in update
 #   outcome_updated                  success: the update is live and healthy
@@ -64,7 +65,7 @@ set_health() {
     if [[ "$REVERT_CASE" == unhealthy ]]; then
         state_write unhealthy "$1"
     else
-        state_remove unhealthy
+        state_remove unhealthy unhealthy-tried
     fi
 }
 
@@ -208,10 +209,34 @@ outcome_update_reverted() {
         notify "FAILED $VERSION and ROLLBACK FAILED" \
             "relrotate tried to update $APP to $VERSION and it failed: $reason. Switching back to $OLD_VERSION failed too: $REVERT_PROBLEMS. The files are still on $VERSION, or partly so after a half-way flip. Updates are blocked; fix the cause and run: relrotate rollback $APP" ;;
     unhealthy)
-        commit_result "failed $VERSION ($reason), ROLLBACK ALSO FAILED: $REVERT_PROBLEMS" || return 0
-        notify "FAILED $VERSION and ROLLBACK FAILED" \
-            "relrotate tried to update $APP to $VERSION and it failed: $reason. Rolling back to $OLD_VERSION did not bring it back healthy: $REVERT_PROBLEMS. Manual attention needed; every timer run checks its health again." ;;
+        if (( ${BASELINE_UNHEALTHY:-0} )); then
+            # OLD_VERSION failed before this attempt: the release is not to blame
+            # for that, and a timer run does not try it again (#266).
+            state_write unhealthy-tried "$VERSION" || return 0
+            commit_result "not verified: $VERSION ($reason; $OLD_VERSION already unhealthy)" || return 0
+            notify "$VERSION not verified: $OLD_VERSION already unhealthy" \
+                "relrotate tried to update $APP to $VERSION and it failed: $reason. $OLD_VERSION was already failing its health check before this attempt, so the cause is probably outside the release (host, config, dependencies). $VERSION is not necessarily broken. Rolling back to $OLD_VERSION did not bring it back healthy either: $REVERT_PROBLEMS. Timer runs do not try $VERSION again while $OLD_VERSION stays unhealthy; every timer run checks its health again. Fix the cause, or run: relrotate update $APP"
+        else
+            commit_result "failed $VERSION ($reason), ROLLBACK ALSO FAILED: $REVERT_PROBLEMS" || return 0
+            notify "FAILED $VERSION and ROLLBACK FAILED" \
+                "relrotate tried to update $APP to $VERSION and it failed: $reason. Rolling back to $OLD_VERSION did not bring it back healthy: $REVERT_PROBLEMS. Manual attention needed; every timer run checks its health again."
+        fi ;;
     esac
+}
+
+# ROLLBACK=no, failure after a completed flip: VERSION stays live and is
+# recorded as installed, with OLD_VERSION as previous (so relrotate rollback
+# works), and marked unhealthy: the next runs recheck it (outcome_recheck).
+# One alert, now; a later recheck only rewrites last-result.
+outcome_update_kept() {
+    local reason="$1" STATE_ON_DISK="$VERSION"
+    state_write previous "$OLD_VERSION" || return 0
+    state_write installed "$VERSION" || return 0
+    marks_clear kept || return 0
+    state_write unhealthy "$VERSION" || return 0
+    commit_result "UNHEALTHY: $VERSION selected, $reason; no automatic rollback (ROLLBACK=no)" || return 0
+    notify "$VERSION needs attention (ROLLBACK=no)" \
+        "relrotate updated $APP to $VERSION and it failed: $reason. The recipe says ROLLBACK=no, so it was not rolled back to $OLD_VERSION: $VERSION stays live, recorded as installed and as unhealthy. Every timer run checks its health again and mails when it passes. Fix the cause, or go back by hand: relrotate rollback $APP"
 }
 
 # outcome_maintenance REASON PAGE_RC: a security release failed after the
@@ -318,7 +343,7 @@ outcome_recheck() {
     local TXN_PHASE="done"   # about what is live now: a lost record alerts
     STATE_ON_DISK="$cur"
     if (( HEALTHY )); then
-        state_remove unhealthy || return 1
+        state_remove unhealthy unhealthy-tried || return 1
         state_write last-result "healthy again: $cur passes its health check" || return 1
         log info event=healthy-again version="$cur"
         notify "$cur healthy again" "relrotate: $APP $cur, recorded as unhealthy, passes its health check again." info

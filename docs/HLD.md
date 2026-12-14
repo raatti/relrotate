@@ -1,7 +1,7 @@
 # relrotate: high-level design
 
 This document gives a new maintainer or an ops reviewer the whole picture in
-about fifteen minutes, before they read code. It describes relrotate 0.4.7
+about fifteen minutes, before they read code. It describes relrotate 0.4.8
 (see [CHANGELOG.md](../CHANGELOG.md)).
 What the tool does for its users is in [README.md](../README.md). This
 document explains how the parts fit together and why they are built that way.
@@ -182,6 +182,7 @@ them as named arguments that live for one run.
 | Global | Set by | Read by | Meaning |
 |---|---|---|---|
 | `STATE_DIR` | `load_recipe` (`lib/recipe.sh`) | state, layouts, outcome, backup | `/var/lib/relrotate/<app>`. |
+| `POLICY_DEFAULT`, `POLICY_SOURCE` | `load_global_conf` (`lib/common.sh`) | `load_recipe` | The `POLICY` of `relrotate.conf` (else `minor`) and where it came from (`relrotate.conf` or `default`). `load_recipe` starts a recipe from it; a recipe that sets `POLICY` wins, then `--policy`. `RECIPE_POLICY_SOURCE` (`recipe`, `relrotate.conf`, `default`) is what `doctor` shows. |
 | `STATE_ROOT` | `relrotate` | notify, spool | `/var/lib/relrotate`, where the outbox lives. |
 | `OLD_VERSION` | `cmd_update`, `rollback_target` | transaction, layouts, outcome, hooks | The version to go back to. |
 | `VERSION` | `cmd_update`, `rollback_target` | transaction, layouts, verify, outcome, hooks | The version being installed or left. |
@@ -224,6 +225,12 @@ sequenceDiagram
     alt no candidate or held
         M-->>T: exit 0, or 1 while still unhealthy
     end
+    alt timer run, still unhealthy, candidate equals unhealthy-tried
+        M-->>T: event=unhealthy-baseline-skip, exit 1, no mail
+    end
+    opt not rechecked above, not a dry run, no maintenance
+        M->>M: one health check, no delay; a failure marks unhealthy and sets BASELINE_UNHEALTHY
+    end
     M->>X: transaction_apply
     X->>L: sweep leftovers of a killed run
     Note over X: TXN_PHASE is pre
@@ -241,10 +248,29 @@ sequenceDiagram
         O->>N: notify updated
     else failure after the flip
         X->>L: revert to OLD_VERSION, or put the maintenance page up
-        X->>O: outcome_update_reverted or outcome_maintenance
+        X->>O: outcome_update_reverted or outcome_maintenance (ROLLBACK=no: outcome_update_kept)
         O->>N: notify failure
     end
 ```
+
+When the revert ends `unhealthy` and the live version was already failing
+before the update (`BASELINE_UNHEALTHY`, set by `cmd_update` from the recheck
+or the one-attempt baseline check), `outcome_update_reverted` records
+`unhealthy-tried` and sends "X not verified: OLD already unhealthy" instead
+of "FAILED X and ROLLBACK FAILED": the release is not known to be at fault,
+and a timer run does not try the same candidate again (#266).
+
+With `ROLLBACK=no` (`fail_after_flip` checks it first, so it wins over the
+maintenance page), a failed `post_flip`, restart or health check is not
+reverted: `outcome_update_kept` records `previous` = `OLD_VERSION`,
+`installed` = `VERSION` and the `unhealthy` mark (after `marks_clear kept`),
+writes `last-result` and sends one alert. The existing unhealthy recheck in
+`cmd_update` then follows it: it checks `installed`, and `BASELINE_UNHEALTHY`
+and `unhealthy-tried` stay out of it (`unhealthy-tried` is only written by a
+revert; `kept` clears a stale one). A half-way flip (before `post_flip`) is
+not kept: it reverts as always, and blocks updates when that fails. The
+reason for a setting rather than a recipe override of `fail_after_flip`: a
+recipe that replaces an internal function breaks when it changes (#274).
 
 The rule behind the steps is written at the top of `lib/transaction.sh`:
 **before the flip, a failure changes nothing and says so; after the flip,
@@ -394,6 +420,7 @@ in its place counts as not set.
 | `incomplete` | The version a partial revert was going to. Blocks updates. |
 | `maintenance` | The failed security release the maintenance page is up for. |
 | `unhealthy` | A live version whose health check failed. Rechecked every run. |
+| `unhealthy-tried` | The candidate that failed while `unhealthy` was already set (or found by the baseline check). A timer run does not try it again while `unhealthy` is set. Cleared with `unhealthy`. |
 | `failed-notified` | "VERSION REASON [STEP]" of the last pre-install alert: one alert per version and reason. |
 | `skip` | A version a manual rollback left. Updates do not install it. |
 
@@ -406,10 +433,11 @@ Which event clears which mark is one table, `marks_clear` in `lib/marks.sh`:
 
 | Event | Clears |
 |---|---|
-| `updated` | `unhealthy`, `failed-notified`, `maintenance` |
+| `updated` | `unhealthy`, `unhealthy-tried`, `failed-notified`, `maintenance` |
 | `rolled-back` | `incomplete`, `failed-notified`, `maintenance` |
 | `reverted` | `failed-notified`, `maintenance` |
-| `adopted` | `incomplete`, `unhealthy`, `failed-notified`, `maintenance` |
+| `kept` | `unhealthy-tried`, `failed-notified`, `maintenance` (`ROLLBACK=no`; `unhealthy` is then written for the kept version) |
+| `adopted` | `incomplete`, `unhealthy`, `unhealthy-tried`, `failed-notified`, `maintenance` |
 | `history` | `failed-notified` |
 | `unskip` | `skip` |
 
@@ -702,7 +730,7 @@ a user's `override.conf` sorts after it and wins (#260).
 
 | Command | Use |
 |---|---|
-| `status [app]`, `status --json` | One line per app with flags: `INCOMPLETE`, `UNHEALTHY`, `MAINTENANCE`, `HELD`, `CHECK-FAILED`, `SKIP`, `WAITING`, and "release checks paused until". |
+| `status [app]`, `status --json` | One line per app with flags: `INCOMPLETE`, `UNHEALTHY`, `UNHEALTHY-TRIED`, `MAINTENANCE`, `HELD`, `CHECK-FAILED`, `SKIP`, `WAITING`, and "release checks paused until". |
 | `doctor [app]` | Checks recipes, the newest release's assets, paths, keyrings, notifications, file owners and modes. Changes nothing. Exit 1 on any FAIL. |
 | `check <app>`, `update -n <app>` | See what would happen; the dry run downloads and verifies only. |
 | `update <app> --policy LEVEL`, `check <app> --policy LEVEL` | Use `patch`, `minor` or `major` instead of the recipe's `POLICY` for this one run; nothing is written. Logs `event=policy-override`. Any other command, `update-all` included, exits 2. |
@@ -801,7 +829,9 @@ runs only the fast part. CI checks that the spec version equals
 
 4. **Before the flip nothing changes; after it, every failure reverts.**
    Why: the admin only has to think about two kinds of failure. Rejected:
-   per-step recovery rules, which grow with every step.
+   per-step recovery rules, which grow with every step. One recipe-level
+   exception, `ROLLBACK=no`, for apps whose data cannot go back (#274): the
+   failed version stays, marked unhealthy.
 
 5. **A maintenance page instead of a rollback for a failed security release**
    (opt-in, symlink layout). Why: rolling back puts the vulnerable version in

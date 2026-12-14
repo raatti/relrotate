@@ -9,7 +9,7 @@
 #
 # One file per marker: installed, previous, last-check, last-result, waiting,
 # notified, check-failed, check-backoff, held, and the failure marks
-# incomplete, maintenance, unhealthy, failed-notified and skip. "held" skips updates. What the failure
+# incomplete, maintenance, unhealthy, unhealthy-tried, failed-notified and skip. "held" skips updates. What the failure
 # marks mean and which event clears them: lib/marks.sh. These are the raw
 # writes; relrotate itself writes through state_write and state_remove, which
 # say what a failure does (lib/outcome.sh). Two deliberate exceptions call

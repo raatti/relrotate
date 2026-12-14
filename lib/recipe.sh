@@ -29,13 +29,13 @@ load_recipe() {
     # them under set -u whatever the layout.
     SOURCE="" TAG_PREFIX="v" VERSION_REGEX="" ALLOW_PRERELEASE="no"
     ASSET="" VERIFY="" CHECKSUM_ASSET="" GPG_SIG_ASSET="" GPG_KEYRING=""
-    POLICY="minor" MAJOR_ACTION="mail"
+    POLICY="@global" MAJOR_ACTION="mail"
     LAYOUT="" TARGET="" RELEASES_DIR="" STRIP_COMPONENTS="" EXTRACT="auto"
     ARCHIVE_MEMBER="" OWNER="" MODE="0755" KEEP="3"
     QUADLET="" QUADLET_USER="" IMAGE="" CONTAINERS=() PIN_DIGEST="no" CHECKSUM_SIG_ASSET=""
     BACKUP_DIR="" BACKUP_KEEP="5"
     SERVICE="" RESTART="yes" HEALTH_URL="" HEALTH_RETRIES="5" HEALTH_DELAY="3"
-    ON_SECURITY_FAILURE="rollback" SECURITY_REGEX='(?i)\bsecurity\b|CVE-[0-9]{4}-[0-9]+'
+    ROLLBACK="yes" ON_SECURITY_FAILURE="rollback" SECURITY_REGEX='(?i)\bsecurity\b|CVE-[0-9]{4}-[0-9]+'
     LINKS=() COPY=()
     unset -f pre_update post_extract post_flip healthcheck on_rollback current_version 2>/dev/null || true
 
@@ -43,6 +43,10 @@ load_recipe() {
     # would stop the run silently with rc 1, and doctor would call the recipe loaded.
     # shellcheck disable=SC1090
     . "$recipe" || die 2 "$APP: the recipe $recipe ended with a failing command (status $?)"
+
+    # The sentinel tells a recipe that sets POLICY from one that does not.
+    if [[ "$POLICY" == "@global" ]]; then POLICY="$POLICY_DEFAULT" RECIPE_POLICY_SOURCE="$POLICY_SOURCE"
+    else RECIPE_POLICY_SOURCE=recipe; fi
 
     STATE_DIR="$STATE_ROOT/$APP"
     mkdir -p "$STATE_DIR" || die 1 "$APP: cannot create the state directory $STATE_DIR"
@@ -64,6 +68,7 @@ load_recipe() {
     case "$PIN_DIGEST" in yes|no) ;; *) die 2 "$APP: PIN_DIGEST must be yes or no" ;; esac
     [[ "$BACKUP_KEEP" =~ ^[1-9][0-9]*$ ]] || die 2 "$APP: BACKUP_KEEP must be a whole number, 1 or more"
     [[ -z "$BACKUP_DIR" || "$BACKUP_DIR" == /* ]] || die 2 "$APP: BACKUP_DIR must be an absolute path"
+    case "$ROLLBACK" in yes|no) ;; *) die 2 "$APP: ROLLBACK must be yes or no" ;; esac
     layout_known || die 2 "$APP: LAYOUT must be symlink|binary|container"
     case "$ON_SECURITY_FAILURE" in
         rollback) ;;

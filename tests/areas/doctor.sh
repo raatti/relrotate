@@ -12,6 +12,14 @@ check "backup hook: doctor says a backup runs and how to turn it off" \
     bash -c "'$RR' doctor web 2>&1 | grep -q 'note  a hook takes a backup before every update, to .*remove the hook'"
 web_recipe minor api-digest
 
+section "doctor notes ROLLBACK=no with ON_SECURITY_FAILURE=maintenance (#274)"
+web_recipe minor api-digest; echo 'ROLLBACK=no' >> "$T/etc/apps.d/web.conf"
+check "ROLLBACK=no alone: no note" bash -c "! '$RR' doctor web 2>&1 | grep -q 'ROLLBACK=no with'"
+echo 'ON_SECURITY_FAILURE=maintenance' >> "$T/etc/apps.d/web.conf"
+check "with maintenance: the note says ROLLBACK=no wins" bash -c "'$RR' doctor web 2>&1 | grep -q 'note  ROLLBACK=no with ON_SECURITY_FAILURE=maintenance: ROLLBACK=no wins'"
+web_recipe minor api-digest; echo 'ON_SECURITY_FAILURE=maintenance' >> "$T/etc/apps.d/web.conf"
+check "maintenance alone: no note" bash -c "! '$RR' doctor web 2>&1 | grep -q 'ROLLBACK=no with'"
+
 section "doctor"
 rm -rf "$T/etc3"; mkdir -p "$T/etc3/apps.d"; cp "$T/etc/relrotate.conf" "$T/etc3/"
 reset_logs; web_install_old; web_recipe minor sha256-sidecar

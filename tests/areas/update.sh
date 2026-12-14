@@ -222,7 +222,7 @@ check "  last-result names post_flip" grep -q 'post_flip hook failed' "$T/state/
 reset_logs; web_install_old; web_recipe minor api-digest
 echo 'healthcheck() { false; true; }' >> "$T/etc/apps.d/web.conf"
 check "a failing step in healthcheck fails the health check" bash -c "! '$RR' update web 2>/dev/null"
-check "  last-result: health check failed" grep -q 'health check failed' "$T/state/web/last-result"
+check "  last-result: the baseline fails the same check, so not verified (#266)" grep -q "not verified: 1.3.0 (health check failed; 1.2.3 already unhealthy)" "$T/state/web/last-result"
 reset_logs; web_install_old; web_recipe minor api-digest
 echo 'post_flip() { false; }; on_rollback() { false; true; }' >> "$T/etc/apps.d/web.conf"
 "$RR" update web >/dev/null 2>&1 || true

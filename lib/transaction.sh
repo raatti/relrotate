@@ -7,7 +7,7 @@
 #   transaction_rollback   make OLD_VERSION live again (what rollback runs)
 #
 # The rule: before the flip, a failure changes nothing and says so; after
-# the flip, every failure reverts. A revert carries on past a failing
+# the flip, every failure reverts (unless the recipe says ROLLBACK=no). A revert carries on past a failing
 # on_rollback hook, restart or health check and reports all of them.
 # The transactions run the steps; lib/outcome.sh decides what to record and
 # who to tell, the success and the interruptions (on_signal) included. The failure marks, and which event clears them: lib/marks.sh.
@@ -68,12 +68,21 @@ revert_update() {
 }
 
 # Failure after the flip (half-way flip, post_flip, restart, health check).
+# With ROLLBACK=no, a failure of a completed flip (FLIPPED, the 2nd argument)
+# is not reverted: the app may have migrated its data. VERSION stays installed
+# and is marked unhealthy; it wins over ON_SECURITY_FAILURE=maintenance. A
+# half-way flip is no such failure (post_flip has not run, files are mixed):
+# it is reverted as always, and blocks updates when that fails.
 # A security release of a recipe with ON_SECURITY_FAILURE=maintenance is not
 # reverted to the version it fixes: the maintenance page goes up instead (#131).
 # While the page is up, any release that fails goes back to it: reverting
 # would serve the version the security release fixed. Returns 1.
 fail_after_flip() {
-    local reason="$1" page_rc=0
+    local reason="$1" flipped="${2:-}" page_rc=0
+    if [[ -n "$flipped" && "${ROLLBACK:-yes}" == no ]]; then
+        log err event=no-rollback reason="$reason" version="$VERSION" previous="$OLD_VERSION"
+        outcome_update_kept "$reason"; return 1
+    fi
     if ! maint_wants_page "$VERSION"; then
         revert_update "$reason"; return 1
     fi
@@ -157,10 +166,10 @@ transaction_apply() {
     esac
     # --- past the flip: every failure reverts, or puts the page up ---
     run_hook post_flip
-    (( HOOK_RC == 0 )) || { fail_after_flip "post_flip hook failed"; return 1; }
-    restart_service || { fail_after_flip "restart failed"; return 1; }
+    (( HOOK_RC == 0 )) || { fail_after_flip "post_flip hook failed" flipped; return 1; }
+    restart_service || { fail_after_flip "restart failed" flipped; return 1; }
     run_healthcheck
-    (( HEALTHY )) || { fail_after_flip "health check failed"; return 1; }
+    (( HEALTHY )) || { fail_after_flip "health check failed" flipped; return 1; }
 
     outcome_updated
 }
